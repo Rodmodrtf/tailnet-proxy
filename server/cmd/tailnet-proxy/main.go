@@ -21,6 +21,10 @@
 //	TP_DNS          resolver host:port (e.g. 100.100.100.100:53 for MagicDNS)
 //	TP_TS_SOCKET    tailscaled socket (device list, DNS suffix)
 //	TP_TRUST_IP     remember a browser's address after it logs in (default true)
+//	TP_TS_AUTHKEY   join the tailnet with an embedded Tailscale node (no
+//	                tailscaled needed); or switch it on in the admin UI
+//	TP_TS_HOSTNAME  the embedded node's machine name (default tailnet-proxy)
+//	TP_TS_ADMIN     port for the admin UI on the tailnet (default 8080, "off")
 //	TP_ADMIN_LISTEN admin web UI (default :8080; "off" disables). It answers
 //	                only private addresses (LAN, tailnet, loopback).
 //
@@ -49,6 +53,8 @@ import (
 	"github.com/Rodmodrtf/tailnet-proxy/server/internal/admin"
 	"github.com/Rodmodrtf/tailnet-proxy/server/internal/proxy"
 	"github.com/Rodmodrtf/tailnet-proxy/server/internal/settings"
+	"github.com/Rodmodrtf/tailnet-proxy/server/internal/tsnode"
+	"github.com/Rodmodrtf/tailnet-proxy/server/internal/wgtun"
 )
 
 // Version is set at build time (-ldflags "-X main.Version=…").
@@ -93,7 +99,9 @@ func config() (proxy.Config, error) {
 // envSettings seeds settings.json on the first start.
 func envSettings(c proxy.Config) settings.Settings {
 	s := settings.Settings{Hostname: c.Hostname, PublicPort: c.PublicPort, TLS: env("TP_TLS", "acme"), ACMEEmail: env("TP_ACME_EMAIL", ""),
-		CertFile: env("TP_CERT_FILE", ""), KeyFile: env("TP_KEY_FILE", ""), Suffix: c.Suffix, DNS: c.DNS, TrustIP: c.TrustIP}
+		CertFile: env("TP_CERT_FILE", ""), KeyFile: env("TP_KEY_FILE", ""), Suffix: c.Suffix, DNS: c.DNS, TrustIP: c.TrustIP,
+		TSAuthKey: env("TP_TS_AUTHKEY", ""), TSHostname: env("TP_TS_HOSTNAME", "")}
+	s.TSEmbedded = s.TSAuthKey != "" || env("TP_TS_EMBEDDED", "") == "true"
 	for _, x := range strings.Split(env("TP_ALLOW", ""), ",") {
 		if x = strings.TrimSpace(x); x != "" {
 			s.Allow = append(s.Allow, x)
@@ -243,10 +251,21 @@ func serve(cfg, base proxy.Config, store *settings.Store) {
 	if hp := env("TP_HTTP_LISTEN", ""); hp != "" { // optional HTTP-01 on port 80
 		go func() { log.Println(http.ListenAndServe(hp, cs.acme.HTTPHandler(nil))) }()
 	}
-	if al := env("TP_ADMIN_LISTEN", ":8080"); al != "off" {
-		a := &admin.Admin{Store: store, Proxy: s, Base: base, Cert: cs.status, Version: Version}
+	al := env("TP_ADMIN_LISTEN", ":8080")
+	a := &admin.Admin{Store: store, Proxy: s, Base: base, Cert: cs.status, Version: Version, Tunnels: wgtun.NewManager()}
+	ah := a.Handler()
+	if p := env("TP_TS_ADMIN", "8080"); p != "off" && al != "off" {
+		a.TSAdmin = p
+	}
+	a.Node = tsnode.New(ah)
+	s.SetNetwork(a.Node, func(name string) (proxy.Dialer, bool) {
+		t, ok := a.Tunnels.Get(name)
+		return t, ok
+	})
+	go a.Apply() // start the Tailscale node and the tunnels
+	if al != "off" {
 		go func() {
-			srv := &http.Server{Addr: al, Handler: a.Handler(), ReadHeaderTimeout: 10 * time.Second}
+			srv := &http.Server{Addr: al, Handler: ah, ReadHeaderTimeout: 10 * time.Second}
 			log.Printf("admin web UI on %s (LAN/tailnet only)", al)
 			log.Println(srv.ListenAndServe())
 		}()

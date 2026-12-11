@@ -28,9 +28,39 @@ type Settings struct {
 	DNS        string   `json:"dns"`
 	TrustIP    bool     `json:"trust_ip"`
 	Routes     []string `json:"routes"`
+	// Via sends a routed domain out through a WireGuard tunnel (by name)
+	// instead of this server's own internet.
+	Via map[string]string `json:"via,omitempty"`
+	// embedded Tailscale node (instead of the host's tailscaled)
+	TSEmbedded   bool   `json:"ts_embedded"`
+	TSHostname   string `json:"ts_hostname,omitempty"`
+	TSAuthKey    string `json:"ts_auth_key,omitempty"`
+	TSControlURL string `json:"ts_control_url,omitempty"`
+	// userspace WireGuard tunnels
+	Tunnels []Tunnel `json:"tunnels,omitempty"`
 	// admin
 	AdminHash string `json:"admin_hash,omitempty"`
 	GuideDone bool   `json:"guide_done,omitempty"`
+}
+
+// Tunnel is one WireGuard tunnel (a wg-quick config).
+type Tunnel struct {
+	Name    string `json:"name"`
+	Conf    string `json:"conf"`
+	Enabled bool   `json:"enabled"`
+}
+
+// clone deep-copies the slices and maps.
+func (s Settings) clone() Settings {
+	c := s
+	c.Allow = append([]string{}, s.Allow...)
+	c.Routes = append([]string{}, s.Routes...)
+	c.Tunnels = append([]Tunnel{}, s.Tunnels...)
+	c.Via = map[string]string{}
+	for k, v := range s.Via {
+		c.Via[k] = v
+	}
+	return c
 }
 
 // Store loads and saves settings.
@@ -58,19 +88,14 @@ func Open(dataDir string, def Settings) (*Store, error) {
 func (st *Store) Get() Settings {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	c := st.s
-	c.Allow = append([]string{}, st.s.Allow...)
-	c.Routes = append([]string{}, st.s.Routes...)
-	return c
+	return st.s.clone()
 }
 
 // Update validates and saves a change.
 func (st *Store) Update(fn func(*Settings) error) (Settings, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	c := st.s
-	c.Allow = append([]string{}, st.s.Allow...)
-	c.Routes = append([]string{}, st.s.Routes...)
+	c := st.s.clone()
 	if err := fn(&c); err != nil {
 		return st.s, err
 	}
@@ -91,6 +116,11 @@ func (st *Store) Update(fn func(*Settings) error) (Settings, error) {
 	st.s = c
 	return c, nil
 }
+
+var (
+	tunRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$`)
+	nodeRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
 
 var hostRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$`)
 
@@ -155,6 +185,45 @@ func Validate(s *Settings) error {
 		routes = append(routes, r)
 	}
 	s.Routes = routes
+	names := map[string]bool{}
+	for i := range s.Tunnels {
+		t := &s.Tunnels[i]
+		t.Name = strings.TrimSpace(t.Name)
+		if !tunRe.MatchString(t.Name) {
+			return fmt.Errorf("tunnel name %q: letters, digits, space . _ - (up to 32)", t.Name)
+		}
+		if strings.EqualFold(t.Name, "this server") || names[strings.ToLower(t.Name)] {
+			return fmt.Errorf("tunnel name %q is taken", t.Name)
+		}
+		names[strings.ToLower(t.Name)] = true
+	}
+	via := map[string]string{}
+	for d, t := range s.Via {
+		d = proxy.NormDomain(d)
+		if t == "" || !seen[d] {
+			continue // only for routed domains
+		}
+		found := false
+		for _, tu := range s.Tunnels {
+			if tu.Name == t {
+				found = true
+			}
+		}
+		if !found {
+			return fmt.Errorf("no tunnel called %q", t)
+		}
+		via[d] = t
+	}
+	s.Via = via
+	s.TSHostname = strings.ToLower(strings.TrimSpace(s.TSHostname))
+	if s.TSHostname != "" && !nodeRe.MatchString(s.TSHostname) {
+		return fmt.Errorf("the Tailscale machine name should be like tailnet-proxy (letters, digits, -)")
+	}
+	s.TSAuthKey = strings.TrimSpace(s.TSAuthKey)
+	s.TSControlURL = strings.TrimSpace(s.TSControlURL)
+	if s.TSControlURL != "" && !strings.HasPrefix(s.TSControlURL, "https://") && !strings.HasPrefix(s.TSControlURL, "http://") {
+		return fmt.Errorf("the control server should be a URL (e.g. https://headscale.example.com)")
+	}
 	return nil
 }
 
@@ -162,6 +231,7 @@ func Validate(s *Settings) error {
 func Apply(s Settings, base proxy.Config) proxy.Config {
 	c := base
 	c.Hostname, c.PublicPort, c.Suffix, c.DNS, c.TrustIP, c.Routes = s.Hostname, s.PublicPort, s.Suffix, s.DNS, s.TrustIP, s.Routes
+	c.Via = s.Via
 	c.Allow = proxy.DefaultAllow()
 	for _, a := range s.Allow {
 		if _, n, err := net.ParseCIDR(a); err == nil {

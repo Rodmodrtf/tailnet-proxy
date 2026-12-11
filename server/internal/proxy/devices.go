@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"sort"
@@ -23,34 +25,25 @@ type Device struct {
 // container) for the tailnet's devices. Without it the list is empty.
 func (s *Server) devices(ctx context.Context) []Device {
 	out := []Device{}
-	sock := s.c().TSSocket
-	if sock == "" {
-		return out
-	}
-	c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		}}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://local-tailscaled.sock/localapi/v0/status", nil)
-	resp, err := c.Do(req)
+	b, err := s.statusJSON(ctx)
 	if err != nil {
 		return out
 	}
-	defer resp.Body.Close()
 	var st struct {
 		MagicDNSSuffix string
 		Self           peer
-		Peer           map[string]peer
+		Peer           map[string]*peer
 	}
-	if json.NewDecoder(resp.Body).Decode(&st) != nil {
+	if json.Unmarshal(b, &st) != nil {
 		return out
 	}
 	if sfx := strings.TrimSuffix(st.MagicDNSSuffix, "."); sfx != "" {
 		s.autoSfx.Store(sfx)
 	}
 	for _, p := range st.Peer {
-		out = append(out, p.device())
+		if p != nil {
+			out = append(out, p.device())
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -90,29 +83,18 @@ type TailscaleInfo struct {
 
 // Tailscale reports the local node's state via tailscaled's local API.
 func (s *Server) Tailscale(ctx context.Context) TailscaleInfo {
-	sock := s.c().TSSocket
-	if sock == "" {
-		return TailscaleInfo{}
-	}
-	c := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		}}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://local-tailscaled.sock/localapi/v0/status", nil)
-	resp, err := c.Do(req)
+	b, err := s.statusJSON(ctx)
 	if err != nil {
 		return TailscaleInfo{}
 	}
-	defer resp.Body.Close()
 	var st struct {
 		BackendState   string
 		MagicDNSSuffix string
 		CurrentTailnet *struct{ Name string }
 		Self           peer
-		Peer           map[string]peer
+		Peer           map[string]*peer
 	}
-	if json.NewDecoder(resp.Body).Decode(&st) != nil {
+	if json.Unmarshal(b, &st) != nil {
 		return TailscaleInfo{}
 	}
 	ti := TailscaleInfo{Available: true, State: st.BackendState, Name: st.Self.device().DNS, Peers: len(st.Peer)}
@@ -123,7 +105,7 @@ func (s *Server) Tailscale(ctx context.Context) TailscaleInfo {
 		ti.Tailnet = st.CurrentTailnet.Name
 	}
 	for _, p := range st.Peer {
-		if p.Online {
+		if p != nil && p.Online {
 			ti.Online++
 		}
 	}
@@ -131,4 +113,30 @@ func (s *Server) Tailscale(ctx context.Context) TailscaleInfo {
 		s.autoSfx.Store(sfx)
 	}
 	return ti
+}
+
+// statusJSON is the tailnet status: from the embedded node when it is on,
+// else from tailscaled's local API when its socket is shared.
+func (s *Server) statusJSON(ctx context.Context) ([]byte, error) {
+	if s.nodeActive() {
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		return s.node.StatusJSON(ctx)
+	}
+	sock := s.c().TSSocket
+	if sock == "" {
+		return nil, errors.New("no tailscale")
+	}
+	c := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		}}}
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://local-tailscaled.sock/localapi/v0/status", nil)
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }

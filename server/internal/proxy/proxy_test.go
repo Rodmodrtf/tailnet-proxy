@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -120,5 +122,78 @@ func TestSetupCodeAndUsers(t *testing.T) {
 	}
 	if err := s.RemoveUser("a"); err != nil || len(s.Users()) != 0 {
 		t.Fatal("remove")
+	}
+}
+
+// fakeDialer records what a tunnel was asked to reach and connects to a
+// local server instead.
+type fakeDialer struct {
+	addr string
+	got  []string
+}
+
+func (f *fakeDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	f.got = append(f.got, addr)
+	var d net.Dialer
+	return d.DialContext(ctx, network, f.addr)
+}
+
+// fakeNode stands in for the embedded Tailscale node.
+type fakeNode struct {
+	addr string
+	got  []string
+}
+
+func (n *fakeNode) Active() bool { return true }
+func (n *fakeNode) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	n.got = append(n.got, addr)
+	var d net.Dialer
+	return d.DialContext(ctx, network, n.addr)
+}
+func (n *fakeNode) StatusJSON(context.Context) ([]byte, error) {
+	return []byte(`{"BackendState":"Running","MagicDNSSuffix":"tail1.ts.net.","Self":{"HostName":"tp","DNSName":"tp.tail1.ts.net.","TailscaleIPs":["100.64.0.1"]},
+"Peer":{"nodekey:1":{"HostName":"nas","DNSName":"nas.tail1.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.9"],"Online":true}}}`), nil
+}
+
+func TestViaTunnelAndNode(t *testing.T) {
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "via "+r.Host) }))
+	defer web.Close()
+	addr := web.Listener.Addr().String()
+	s := New(Config{DataDir: t.TempDir(), Routes: []string{"bbc.co.uk", "example.org"}, Via: map[string]string{"bbc.co.uk": "uk"}})
+	tun := &fakeDialer{addr: addr}
+	node := &fakeNode{addr: addr}
+	s.SetNetwork(node, func(name string) (Dialer, bool) { return tun, name == "uk" })
+	u := User{Routes: true}
+	get := func(hostport string) string {
+		c, err := s.dial(context.Background(), hostport, u)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		defer c.Close()
+		io.WriteString(c, "GET / HTTP/1.0\r\nHost: "+hostport+"\r\n\r\n")
+		b, _ := io.ReadAll(c)
+		return string(b)
+	}
+	if r := get("www.bbc.co.uk:80"); !strings.Contains(r, "via www.bbc.co.uk") || len(tun.got) != 1 || tun.got[0] != "www.bbc.co.uk:80" {
+		t.Fatalf("tunnel route: %q %v", r, tun.got)
+	}
+	// MagicDNS short and full names go through the node
+	if r := get("nas:80"); !strings.Contains(r, "via nas") || node.got[0] != "100.64.0.9:80" {
+		t.Fatalf("node: %q %v", r, node.got)
+	}
+	if r := get("nas.tail1.ts.net:80"); !strings.Contains(r, "via nas") {
+		t.Fatalf("node fqdn: %q", r)
+	}
+	if d := s.devices(context.Background()); len(d) != 1 || d[0].Name != "nas" || !d[0].Online {
+		t.Fatalf("devices %+v", d)
+	}
+	// a tunnel that's down fails closed (no leak through this server)
+	s.SetConfig(Config{DataDir: t.TempDir(), Routes: []string{"itv.com"}, Via: map[string]string{"itv.com": "gone"}})
+	if r := get("itv.com:443"); !strings.Contains(r, `tunnel "gone" is down`) {
+		t.Fatalf("down tunnel: %q", r)
+	}
+	// not routed, not on the tailnet -> refused
+	if r := get("example.com:80"); !strings.HasPrefix(r, "error:") {
+		t.Fatalf("internet: %q", r)
 	}
 }

@@ -5,8 +5,9 @@ any Chrome, through **your own encrypted proxy**. No VPN app, no admin rights
 on the computer: just a browser extension. Everything else the browser does
 stays direct.
 
-This repo is the **server**: a small Docker container that joins your
-tailnet with its own Tailscale node and acts as the proxy. Browsers use it
+This repo is the **server**: a single Docker container that joins your
+tailnet with its own built-in Tailscale node, can run WireGuard tunnels, and
+acts as the proxy. Browsers use it
 through the **Tailnet Proxy** Chrome extension (distributed privately), which
 sends only tailnet addresses (`100.x`, `*.ts.net`, short names like
 `homeserver`) and your routed websites through the proxy, logs in for you and
@@ -26,18 +27,28 @@ Chrome ──TLS──▶ your proxy (home, port 443) ──▶ tailnet devices 
 - The proxy only connects to your tailnet (`100.64.0.0/10`,
   `fd7a:115c:a1e0::/48`), networks you add, and websites you list —
   never the rest of the internet.
+- **Built-in Tailscale node** (tsnet): the container is its own machine on
+  your tailnet. No tailscaled, no sidecar, no `NET_ADMIN`, no `/dev/net/tun`.
+  Join with an auth key or a sign-in link; Headscale works too.
+- **WireGuard tunnels** in user space (wireguard-go + gVisor netstack): paste
+  or upload a `.conf` (e.g. from a VPN provider) and pick, per routed
+  website, whether it leaves through this server's internet or a tunnel.
+  DNS for those websites goes through the tunnel as well. If a tunnel is
+  down, its websites fail rather than leak out of the server's own line.
 
 ## Self-host with Docker
 
 You need: a machine at home with Docker, a domain name pointing at your home
 IP, and TCP 443 forwarded from your router to that machine.
 
-1. Create a Tailscale auth key (admin console → Settings → Keys) and put it in
-   `.env` as `TS_AUTHKEY=…` (see `.env.example`).
-2. `docker compose up -d` — the proxy joins your tailnet.
-3. Open the **admin web UI** at `http://tailnet-proxy:8080` from a tailnet
-   device (or `http://<this machine>:8080` on your LAN). It answers only
-   private addresses. The **setup guide** walks you through:
+1. `docker compose up -d` (optionally with `TP_TS_AUTHKEY=…` in `.env`, see
+   `.env.example`).
+2. Open the **admin web UI** at `http://<this machine>:8080` on your LAN (or
+   `http://tailnet-proxy:8080` from a tailnet device once it has joined). It
+   answers only private addresses. On the **Tailscale** page, click
+   *Sign in to Tailscale* (or paste an auth key) to add the container to
+   your tailnet.
+3. The **setup guide** walks you through:
    1. an admin password,
    2. the public hostname and port,
    3. a check of DNS, the port forward and the certificate (Let's Encrypt,
@@ -47,7 +58,17 @@ IP, and TCP 443 forwarded from your router to that machine.
 
 The web UI also has an overview (Tailscale, certificate, connections, blocked
 addresses), **logins** (add, remove, allow routed websites per login),
-**routes** (websites sent through this server) and **settings**.
+**routes** (websites sent through this server, each via its internet or a
+tunnel), **Tailscale** (node status, sign-in, log out), **tunnels**
+(WireGuard: add, replace, on/off, handshake and traffic) and **settings**.
+
+Subnet routes advertised on your tailnet are accepted by the built-in node;
+add those networks under Settings → *Extra networks* to reach them.
+
+Already run Tailscale on the host? Choose *The host's Tailscale* on the
+Tailscale page and share its socket instead: mount `/run/tailscale` and set
+`TP_TS_SOCKET=/run/tailscale/tailscaled.sock`, `TP_DNS=100.100.100.100:53`,
+with `network_mode: host` and `user: "0"`.
 
 Logins can also be managed from the command line:
 `docker compose exec tailnet-proxy tailnet-proxy user add "Work laptop"`
@@ -68,10 +89,15 @@ variables only seed the first start:
 | `TP_DNS` | | resolver, e.g. `100.100.100.100:53` (MagicDNS) |
 | `TP_SUFFIX` | auto | tailnet DNS suffix for short names |
 | `TP_TRUST_IP` | `true` | trust a browser's address for 12 h after it logs in |
+| `TP_TS_AUTHKEY` | | join the tailnet with the built-in node using this key |
+| `TP_TS_EMBEDDED` | | `true`: use the built-in node (sign in from the web UI) |
+| `TP_TS_HOSTNAME` | `tailnet-proxy` | the built-in node's machine name |
 
 Always from the environment: `TP_LISTEN` (`:8443`), `TP_ADMIN_LISTEN`
 (`:8080`, `off` disables), `TP_DATA` (`/data`), `TP_TS_SOCKET` (tailscaled
-socket: device list + suffix), `TP_ROUTES_FILE` (extra routed domains).
+socket, when not using the built-in node), `TP_TS_ADMIN` (`8080`: the
+admin UI's port on the tailnet, `off` disables), `TP_ROUTES_FILE` (extra
+routed domains).
 
 ## Protocol
 
@@ -80,6 +106,8 @@ Shared by the server and superui:
 - `CONNECT host:port` / absolute-URI requests with
   `Proxy-Authorization: Basic <name>:<token>`
 - `GET /.superui/routes` (Bearer token) → `{domains, tunnels, port, suffix}`
+  (`tunnels` maps each domain to the tunnel it leaves through, or
+  `this server`)
 - `GET /.superui/devices` (Bearer) → `{devices: [{name, dns, ip, os, online}]}`
 - `GET /.superui/ping` → `204`
 

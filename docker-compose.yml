@@ -1,47 +1,27 @@
-# Tailnet Proxy, self-hosted: the proxy shares a network with its own Tailscale
-# node, so it can reach your tailnet.
-#   1. put a Tailscale auth key in .env (TS_AUTHKEY=…)
+# Tailnet Proxy, self-hosted — one container. It joins your tailnet with its
+# own built-in Tailscale node (no tailscaled, no NET_ADMIN, no /dev/net/tun).
+#   1. optional: put a Tailscale auth key in .env (TP_TS_AUTHKEY=…) — or
+#      sign in with a link from the admin web UI instead
 #   2. docker compose up -d
-#   3. open the admin web UI — http://tailnet-proxy:8080 from a tailnet device
-#      (or http://<this machine>:8080 on your LAN) — and follow the setup guide
-#      (admin password, public hostname, port forward check, first login).
+#   3. open the admin web UI — http://<this machine>:8080 on your LAN, or
+#      http://tailnet-proxy:8080 from a tailnet device once it has joined —
+#      and follow the setup guide.
 services:
-  tailscale:
-    image: tailscale/tailscale:stable
-    hostname: tailnet-proxy
-    environment:
-      TS_AUTHKEY: ${TS_AUTHKEY}          # an auth key from the Tailscale admin console
-      TS_STATE_DIR: /var/lib/tailscale
-      TS_SOCKET: /var/run/tailscale/tailscaled.sock
-      TS_USERSPACE: "false"
-    volumes:
-      - ts-state:/var/lib/tailscale
-      - ts-socket:/var/run/tailscale
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    cap_add: [net_admin, sys_module]
-    ports:
-      - "443:8443"                       # browsers connect here (TLS)
-      - "8080:8080"                      # admin web UI (answers LAN/tailnet only)
-    restart: unless-stopped
-
   tailnet-proxy:
     image: ghcr.io/rodmodrtf/tailnet-proxy:latest
     build: .
-    network_mode: service:tailscale      # same network as the Tailscale node
-    depends_on: [tailscale]
-    user: "0"                            # to read the tailscaled socket
+    hostname: tailnet-proxy
     environment:
+      TP_TS_AUTHKEY: ${TP_TS_AUTHKEY:-}  # optional: join the tailnet on first start
+      TP_TS_EMBEDDED: "true"             # use the built-in Tailscale node
       TP_HOSTNAME: ${TP_HOSTNAME:-}      # optional: can also be set in the web UI
       TP_ACME_EMAIL: ${TP_ACME_EMAIL:-}
-      TP_DNS: 100.100.100.100:53         # MagicDNS, for device names
-      TP_TS_SOCKET: /var/run/tailscale/tailscaled.sock
+    ports:
+      - "443:8443"                       # browsers connect here (TLS)
+      - "8080:8080"                      # admin web UI (answers LAN/tailnet only)
     volumes:
-      - data:/data
-      - ts-socket:/var/run/tailscale:ro
+      - data:/data                       # settings, logins, certificates, node state
     restart: unless-stopped
 
 volumes:
-  ts-state:
-  ts-socket:
   data:

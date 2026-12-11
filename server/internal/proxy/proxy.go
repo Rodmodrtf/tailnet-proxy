@@ -48,7 +48,22 @@ type Config struct {
 	TrustIP    bool         // remember a browser's address after it logs in (12 h)
 	TSSocket   string       // optional tailscaled socket for the device list
 	MaxConns   int
-	Routes     []string // routed websites (domains), in addition to RoutesFile
+	Routes     []string          // routed websites (domains), in addition to RoutesFile
+	Via        map[string]string // routed domain -> WireGuard tunnel name ("" = this server's internet)
+}
+
+// Node is an embedded tailnet node: when active, tailnet traffic and the
+// device list go through it instead of the host's network.
+type Node interface {
+	Active() bool
+	Dial(ctx context.Context, network, addr string) (net.Conn, error)
+	StatusJSON(ctx context.Context) ([]byte, error)
+}
+
+// Dialer connects through a WireGuard tunnel (names resolve through the
+// tunnel's DNS).
+type Dialer interface {
+	Dial(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // DefaultAllow is the Tailscale address space.
@@ -82,7 +97,17 @@ type Server struct {
 	resolver atomic.Pointer[net.Resolver]
 	fwd      *httputil.ReverseProxy
 	started  time.Time
+	node     Node
+	tunnel   func(name string) (Dialer, bool)
+	names    atomic.Pointer[nameCache]
 }
+
+// SetNetwork plugs in the embedded node and the tunnels (call before serving).
+func (s *Server) SetNetwork(node Node, tunnel func(name string) (Dialer, bool)) {
+	s.node, s.tunnel = node, tunnel
+}
+
+func (s *Server) nodeActive() bool { return s.node != nil && s.node.Active() }
 
 // c returns the current configuration.
 func (s *Server) c() Config { return *s.cfgp.Load() }
@@ -363,13 +388,24 @@ func NormDomain(d string) string {
 }
 
 func routed(host string, routes []string) bool {
+	_, ok := routeFor(host, routes)
+	return ok
+}
+
+// routeFor returns the routed domain that covers host.
+func routeFor(host string, routes []string) (string, bool) {
+	best := ""
 	for _, d := range routes {
-		if host == d || strings.HasSuffix(host, "."+d) {
-			return true
+		if (host == d || strings.HasSuffix(host, "."+d)) && len(d) > len(best) {
+			best = d
 		}
 	}
-	return false
+	return best, best != ""
 }
+
+// ViaName is where a routed domain goes out: a tunnel name, or "" for this
+// server's own internet.
+func (s *Server) ViaName(domain string) string { return s.c().Via[domain] }
 
 func (s *Server) allowedIP(ip net.IP) bool {
 	for _, n := range s.c().Allow {
@@ -380,23 +416,63 @@ func (s *Server) allowedIP(ip net.IP) bool {
 	return false
 }
 
-// resolve maps a host to an address the proxy may connect to.
-func (s *Server) resolve(ctx context.Context, host string, u User) (net.IP, error) {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+// nameCache maps tailnet names to addresses (from the embedded node).
+type nameCache struct {
+	at time.Time
+	ip map[string]net.IP
+}
+
+func (s *Server) nodeLookup(ctx context.Context, host string) net.IP {
+	nc := s.names.Load()
+	if nc == nil || time.Since(nc.at) > 15*time.Second {
+		b, err := s.node.StatusJSON(ctx)
+		if err != nil {
+			return nil
+		}
+		var st struct {
+			Self *peer
+			Peer map[string]*peer
+		}
+		if json.Unmarshal(b, &st) != nil {
+			return nil
+		}
+		nc = &nameCache{at: time.Now(), ip: map[string]net.IP{}}
+		all := []*peer{st.Self}
+		for _, p := range st.Peer {
+			all = append(all, p)
+		}
+		for _, p := range all {
+			if p == nil || len(p.TailscaleIPs) == 0 {
+				continue
+			}
+			ip := net.ParseIP(p.TailscaleIPs[0])
+			fq := strings.ToLower(strings.TrimSuffix(p.DNSName, "."))
+			nc.ip[fq] = ip
+			nc.ip[strings.SplitN(fq, ".", 2)[0]] = ip
+		}
+		s.names.Store(nc)
+	}
+	return nc.ip[host]
+}
+
+// resolve maps a tailnet host (name or address) to an address the proxy may
+// connect to.
+func (s *Server) resolve(ctx context.Context, host string) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		if !s.allowedIP(ip) {
 			return nil, fmt.Errorf("%s isn't an allowed address", host)
 		}
 		return ip, nil
 	}
-	if u.Routes && strings.Contains(host, ".") && routed(host, s.Routes()) {
-		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		ips, err := s.resolver.Load().LookupIP(ctx, "ip", host)
-		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("%s: couldn't look it up", host)
+	if s.nodeActive() {
+		if ip := s.nodeLookup(ctx, host); ip != nil {
+			return ip, nil
 		}
-		return ips[0], nil
+		if sfx := s.Suffix(); sfx != "" && strings.HasSuffix(host, "."+sfx) {
+			if ip := s.nodeLookup(ctx, strings.TrimSuffix(host, "."+sfx)); ip != nil {
+				return ip, nil
+			}
+		}
 	}
 	if sfx := s.Suffix(); !strings.Contains(host, ".") && sfx != "" {
 		host += "." + sfx
@@ -420,12 +496,41 @@ func (s *Server) dial(ctx context.Context, hostport string, u User) (net.Conn, e
 	if err != nil {
 		return nil, err
 	}
-	ip, err := s.resolve(ctx, h, u)
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	if dom, ok := routeFor(h, s.Routes()); ok && u.Routes && net.ParseIP(h) == nil {
+		if via := s.ViaName(dom); via != "" {
+			var t Dialer
+			ok := false
+			if s.tunnel != nil {
+				t, ok = s.tunnel(via)
+			}
+			if !ok {
+				return nil, fmt.Errorf("tunnel %q is down", via)
+			}
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return t.Dial(ctx, "tcp", net.JoinHostPort(h, p))
+		}
+		lctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		ips, err := s.resolver.Load().LookupIP(lctx, "ip", h)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("%s: couldn't look it up", h)
+		}
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), p))
+	}
+	ip, err := s.resolve(ctx, h)
 	if err != nil {
 		return nil, err
 	}
-	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), p))
+	addr := net.JoinHostPort(ip.String(), p)
+	if s.nodeActive() {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return s.node.Dial(ctx, "tcp", addr)
+	}
+	return d.DialContext(ctx, "tcp", addr)
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -573,6 +678,9 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	tun := map[string]string{}
 	for _, d := range doms {
 		tun[d] = "this server"
+		if v := s.ViaName(d); v != "" {
+			tun[d] = v
+		}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"domains": doms, "tunnels": tun, "port": s.c().PublicPort, "suffix": s.Suffix(),
 		"routes": map[bool]string{true: "all", false: "none"}[u.Routes]})

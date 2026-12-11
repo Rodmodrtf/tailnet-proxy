@@ -29,8 +29,9 @@ const pill = (t, k) => h("span", { class: "pill " + (k || "") }, t);
 async function copy(t) { try { await navigator.clipboard.writeText(t); toast("Copied"); } catch (_) { toast("Select it and copy"); } }
 
 // ---------------------------------------------------------------- shell
-const PAGES = [["overview", "Overview"], ["guide", "Setup guide"], ["logins", "Logins"], ["routes", "Routes"], ["settings", "Settings"]];
-let STATE = {};
+const PAGES = [["overview", "Overview"], ["guide", "Setup guide"], ["logins", "Logins"], ["routes", "Routes"], ["tailscale", "Tailscale"], ["tunnels", "Tunnels"], ["settings", "Settings"]];
+let STATE = {}, TIMER = 0;
+const bytes = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
 function shell(active) {
   const app = $("#app");
   app.replaceChildren(h("div", { class: "shell" },
@@ -50,8 +51,9 @@ async function boot() {
 window.addEventListener("hashchange", () => STATE.logged_in && route());
 function route() {
   const id = (location.hash || "").slice(1) || (STATE.guide_done ? "overview" : "guide");
+  clearInterval(TIMER);
   const m = shell(id);
-  ({ overview, guide, logins, routes, settings }[id] || overview)(m).catch((e) => m.replaceChildren(h("p", { class: "msg bad" }, e.message)));
+  ({ overview, guide, logins, routes, tailscale, tunnels, settings }[id] || overview)(m).catch((e) => m.replaceChildren(h("p", { class: "msg bad" }, e.message)));
 }
 
 // ---------------------------------------------------------------- auth
@@ -74,7 +76,7 @@ function loginScreen() { authCard("Sign in", "Manage your Tailnet Proxy server."
 async function overview(m) {
   const s = await api("status");
   const ts = s.tailscale || {}, c = s.cert || {}, px = s.proxy || {};
-  const tsPill = !ts.available ? pill("not connected to tailscaled", "warn") : ts.state === "Running" ? pill("connected", "ok") : pill(ts.state || "unknown", "bad");
+  const tsPill = !ts.available ? pill("not connected", "warn") : ts.state === "Running" ? pill("connected", "ok") : pill(ts.state || "unknown", "bad");
   const certPill = c.until ? pill("valid until " + date(c.until), c.until * 1000 - Date.now() > 14 * 864e5 ? "ok" : "warn") : pill(c.error || "not issued yet", "warn");
   fill(m,
     h("h1", {}, "Overview"), h("p", { class: "lead" }, s.hostname ? "Browsers connect to " : "Not set up yet — ", s.hostname ? h("b", { class: "mono" }, s.hostname + (s.public_port === 443 ? "" : ":" + s.public_port)) : h("a", { href: "#guide" }, "open the setup guide")),
@@ -82,7 +84,7 @@ async function overview(m) {
       h("div", { class: "card" }, h("h3", {}, "Proxy"), h("div", { class: "row" }, pill("running", "ok"), pill(px.active + " open connection" + (px.active === 1 ? "" : "s"))),
         h("p", { class: "sub" }, "Up since " + new Date(px.started * 1000).toLocaleString() + " · " + px.sessions + " remembered browser address" + (px.sessions === 1 ? "" : "es"))),
       h("div", { class: "card" }, h("h3", {}, "Tailscale"), h("div", { class: "row" }, tsPill),
-        h("p", { class: "sub" }, ts.available ? [ts.name, ts.ip, ts.tailnet].filter(Boolean).join(" · ") + " — " + ts.online + " of " + ts.peers + " devices online" : "Set TP_TS_SOCKET (the compose file does) to see the tailnet here.")),
+        h("p", { class: "sub" }, ts.available ? [ts.name, ts.ip, ts.tailnet].filter(Boolean).join(" · ") + " — " + ts.online + " of " + ts.peers + " devices online" : ["Not on a tailnet yet — ", h("a", { href: "#tailscale" }, "turn on the built-in node")])),
       h("div", { class: "card" }, h("h3", {}, "Certificate"), h("div", { class: "row" }, certPill),
         h("p", { class: "sub" }, s.tls === "acme" ? "Let's Encrypt, renewed automatically." : "Your own certificate files.")),
       h("div", { class: "card" }, h("h3", {}, "Usage"), h("div", { class: "stat" }, s.logins + " login" + (s.logins === 1 ? "" : "s")),
@@ -168,23 +170,137 @@ async function logins(m) {
 
 // ---------------------------------------------------------------- routes
 async function routes(m) {
-  const cfg = await api("settings");
-  let list = cfg.routes || [];
+  const [cfg, tu] = await Promise.all([api("settings"), api("tunnels")]);
+  let list = cfg.routes || [], via = cfg.via || {};
+  const tuns = (tu.tunnels || []).map((t) => t.name);
   const add = h("input", { placeholder: "e.g. bbc.co.uk" });
+  const addVia = h("select", {}, h("option", { value: "" }, "This server's internet"), tuns.map((n) => h("option", { value: n }, "Tunnel: " + n)));
   const bulk = h("textarea", { placeholder: "one domain per line" });
-  const chips = h("div", { class: "chips" });
-  const save = async (next) => { try { const r = await api("routes", { routes: next }); list = r.routes || []; draw(); toast("Saved"); } catch (e) { toast(e.message); } };
-  const draw = () => chips.replaceChildren(...(list.length ? list.map((d) => h("span", { class: "chip" }, d, h("button", { title: "Remove", onclick: () => save(list.filter((x) => x !== d)) }, "✕"))) : [h("span", { class: "sub" }, "No routed websites — only your tailnet goes through the proxy.")]));
+  const box = h("div", { class: "list" });
+  const save = async (next, nextVia) => {
+    try { const r = await api("routes", { routes: next, via: nextVia || via }); list = r.routes || []; via = r.via || {}; draw(); toast("Saved"); } catch (e) { toast(e.message); }
+  };
+  const draw = () => box.replaceChildren(...(list.length ? list.map((d) => {
+    const sel = h("select", { style: "width:auto;min-width:200px", onchange: (e) => save(list, Object.assign({}, via, { [d]: e.target.value })) },
+      h("option", { value: "" }, "This server's internet"), tuns.map((n) => h("option", { value: n }, "Tunnel: " + n)));
+    sel.value = via[d] || "";
+    return h("div", { class: "item" }, h("div", { class: "grow mono" }, d), sel,
+      h("button", { class: "btn sm danger", title: "Remove", onclick: () => save(list.filter((x) => x !== d)) }, "Remove"));
+  }) : [h("p", { class: "sub" }, "No routed websites — only your tailnet goes through the proxy.")]));
   draw();
   m.replaceChildren(
-    h("h1", {}, "Routes"), h("p", { class: "lead" }, "Websites that go through this server (and out of its internet connection) for logins allowed to use routes. A domain covers its subdomains. Everything else stays direct."),
+    h("h1", {}, "Routes"), h("p", { class: "lead" }, "Websites that go through this server for logins allowed to use routes — out of its own internet connection, or through one of its WireGuard tunnels (DNS too). A domain covers its subdomains. Everything else stays direct."),
     h("div", { class: "card" }, h("h3", {}, "Add a website"),
-      h("div", { class: "row" }, h("div", { style: "flex:1;min-width:220px" }, add), h("button", { class: "btn primary", onclick: () => { if (add.value.trim()) { save([...list, add.value]); add.value = ""; } } }, "Add"))),
-    h("div", { class: "card" }, h("h3", {}, "Routed websites"), chips),
+      h("div", { class: "row" }, h("div", { style: "flex:1;min-width:220px" }, add), h("div", {}, addVia),
+        h("button", { class: "btn primary", onclick: () => {
+          const d = add.value.trim(); if (!d) return;
+          const nv = Object.assign({}, via); if (addVia.value) nv[d] = addVia.value; // the server normalises the domain
+          save([...list, d], nv); add.value = "";
+        } }, "Add")),
+      tuns.length ? null : h("p", { class: "sub" }, "Add a WireGuard tunnel (", h("a", { href: "#tunnels" }, "Tunnels"), ") to send some websites out through a VPN instead.")),
+    h("div", { class: "card" }, h("h3", {}, "Routed websites"), box),
     h("details", { class: "card" }, h("summary", { style: "cursor:pointer;font-weight:650" }, "Paste many at once"),
-      h("p", { class: "sub" }, "One domain per line (URLs are fine; they're trimmed to the domain). Replaces the list."), bulk,
+      h("p", { class: "sub" }, "One domain per line (URLs are fine; they're trimmed to the domain). Replaces the list; tunnel choices are kept for domains still in it."), bulk,
       h("div", { style: "margin-top:10px" }, h("button", { class: "btn", onclick: () => save(bulk.value.split(/\s+/).filter(Boolean)) }, "Replace the list"))));
   bulk.value = list.join("\n");
+}
+
+// ---------------------------------------------------------------- tailscale
+async function tailscale(m) {
+  let t = await api("tailscale");
+  const name = h("input", { value: t.hostname || "", placeholder: "tailnet-proxy" });
+  const key = h("input", { type: "password", autocomplete: "off", placeholder: t.has_key ? "(saved — paste a new one to replace)" : "tskey-auth-… (optional: or sign in with a link)" });
+  const ctl = h("input", { value: t.control_url || "", placeholder: "default: Tailscale (or your Headscale URL)" });
+  const mode = h("select", {}, h("option", { value: "embedded" }, "Built-in node — this container joins the tailnet itself"),
+    h("option", { value: "host" }, t.socket ? "The host's Tailscale (shared tailscaled socket)" : "Off — no tailnet access"));
+  mode.value = t.embedded ? "embedded" : "host";
+  const statusBox = h("div", {});
+  const drawStatus = () => {
+    const n = t.node || {}, st = t.status || {};
+    if (t.embedded) {
+      const ok = n.state === "Running";
+      fill(statusBox,
+        h("div", { class: "row" }, pill(ok ? "connected" : n.state === "NeedsLogin" ? "needs sign-in" : n.state || "starting", ok ? "ok" : n.state === "NeedsLogin" ? "warn" : ""),
+          ok ? h("span", { class: "sub" }, [n.dns_name || n.name, n.ip, n.tailnet].filter(Boolean).join(" · ")) : null),
+        n.error ? h("p", { class: "msg bad" }, n.error) : null,
+        n.auth_url ? h("div", { style: "margin-top:12px" }, h("p", { class: "sub" }, "Open this link and sign in to add this server to your tailnet (or paste an auth key above and save):"),
+          h("div", { class: "row" }, h("a", { class: "btn primary", href: n.auth_url, target: "_blank", rel: "noopener" }, "Sign in to Tailscale"), h("button", { class: "btn sm", onclick: () => copy(n.auth_url) }, "Copy link"))) : null,
+        ok ? h("p", { class: "sub" }, st.online + " of " + st.peers + " devices online. ", t.admin_port ? ["This page is also on your tailnet at ", h("span", { class: "mono" }, "http://" + (n.name || "tailnet-proxy") + ":" + t.admin_port), "."] : "") : null,
+        ok ? h("p", { class: "sub" }, "Subnet routes from your tailnet are accepted; to reach those networks add them under Settings → Extra networks. In the Tailscale admin console you can turn off key expiry for this machine.") : null,
+        h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn sm danger", onclick: async () => {
+          if (!confirm("Log this server out of the tailnet? It forgets its identity; you'll need to sign in again.")) return;
+          try { t = await api("tailscale/logout", {}); drawStatus(); toast("Logged out"); } catch (e) { toast(e.message); }
+        } }, "Log out / switch tailnet")));
+    } else if (st.available) {
+      fill(statusBox, h("div", { class: "row" }, pill(st.state === "Running" ? "connected" : st.state, st.state === "Running" ? "ok" : "warn"), h("span", { class: "sub" }, [st.name, st.ip, st.tailnet].filter(Boolean).join(" · "))),
+        h("p", { class: "sub" }, "Using the host's tailscaled through its socket. " + st.online + " of " + st.peers + " devices online."));
+    } else {
+      fill(statusBox, h("p", { class: "sub" }, "Not on a tailnet. Choose the built-in node above."));
+    }
+  };
+  drawStatus();
+  TIMER = setInterval(async () => { if (!t.embedded) return; try { t = Object.assign(t, await api("tailscale")); drawStatus(); } catch (_) {} }, 4000);
+  m.replaceChildren(
+    h("h1", {}, "Tailscale"), h("p", { class: "lead" }, "How this server reaches your tailnet. The built-in node needs no tailscaled, no extra container and no special permissions — it shows up as its own machine in your tailnet."),
+    h("div", { class: "card" }, h("h3", {}, "Status"), statusBox),
+    h("div", { class: "card" }, h("h3", {}, "Connection"),
+      h("label", {}, "Mode"), mode,
+      h("div", { id: "embf" },
+        h("div", { class: "two" }, h("div", {}, h("label", {}, "Auth key ", h("span", { class: "hint" }, "from the admin console → Settings → Keys")), key), h("div", {}, h("label", {}, "Machine name"), name)),
+        h("details", {}, h("summary", { class: "sub", style: "cursor:pointer;margin-top:12px" }, "Advanced"), h("label", {}, "Control server"), ctl)),
+      h("div", { class: "row", style: "margin-top:14px" }, h("button", { class: "btn primary", onclick: async () => {
+        try { t = await api("tailscale", { embedded: mode.value === "embedded", hostname: name.value, authkey: key.value, control_url: ctl.value }); key.value = ""; drawStatus(); toast("Saved"); } catch (e) { toast(e.message); }
+      } }, "Save"))));
+  const sync = () => ($("#embf").style.display = mode.value === "embedded" ? "" : "none");
+  mode.onchange = sync; sync();
+}
+
+// ---------------------------------------------------------------- tunnels
+async function tunnels(m) {
+  const name = h("input", { placeholder: "e.g. uk" });
+  const conf = h("textarea", { placeholder: "[Interface]\nPrivateKey = …\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = …\nAllowedIPs = 0.0.0.0/0\nEndpoint = vpn.example.com:51820" });
+  const file = h("input", { type: "file", accept: ".conf,text/plain", onchange: async (e) => {
+    const f = e.target.files[0]; if (!f) return; conf.value = await f.text();
+    if (!name.value) name.value = f.name.replace(/\.conf$/i, "").slice(0, 32);
+  } });
+  const box = h("div", { class: "list" });
+  const draw = (l) => box.replaceChildren(...(l.length ? l.map((t) => {
+    const x = t.stats || {}, fresh = x.last_handshake && Date.now() / 1000 - x.last_handshake < 180;
+    const p = !t.enabled ? pill("off") : x.error ? pill("error", "bad") : !x.up ? pill("starting") : fresh ? pill("connected", "ok") : pill("waiting for handshake", "warn");
+    return h("div", { class: "item", style: "flex-wrap:wrap" },
+      h("div", { class: "grow" }, h("div", { class: "row" }, h("b", {}, t.name), p),
+        h("div", { class: "sub" }, [t.endpoint && "server " + t.endpoint, t.address && "address " + t.address, t.dns && "DNS " + t.dns].filter(Boolean).join(" · ")),
+        x.error ? h("div", { class: "msg bad", style: "margin-top:2px" }, x.error) : null,
+        t.enabled && x.up ? h("div", { class: "sub" }, "last handshake " + ago(x.last_handshake) + " · ↓ " + bytes(x.rx) + " ↑ " + bytes(x.tx)) : null,
+        h("div", { class: "sub" }, (t.domains || []).length ? "Used by " + t.domains.join(", ") : "No websites use it yet — pick it on the Routes page.")),
+      h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: t.enabled, onchange: async (e) => { draw((await api("tunnels/toggle", { name: t.name, enabled: e.target.checked })).tunnels); } }), h("span", { class: "sub" }, "on")),
+      h("button", { class: "btn sm", onclick: async () => {
+        const nn = prompt("New name for " + t.name, t.name); if (!nn || nn === t.name) return;
+        try { draw((await api("tunnels", { old: t.name, name: nn })).tunnels); } catch (e) { toast(e.message); }
+      } }, "Rename"),
+      h("button", { class: "btn sm", onclick: () => { name.value = t.name; name.dataset.old = t.name; conf.value = ""; conf.placeholder = "Paste the new config for " + t.name; name.scrollIntoView({ behavior: "smooth" }); conf.focus(); } }, "Replace config"),
+      h("button", { class: "btn sm danger", onclick: async () => {
+        if (!confirm("Delete tunnel " + t.name + "? Websites using it go back to this server's internet.")) return;
+        draw((await api("tunnels/delete", { name: t.name })).tunnels);
+      } }, "Delete"));
+  }) : [h("p", { class: "sub" }, "No tunnels yet.")]));
+  const refresh = async () => draw((await api("tunnels")).tunnels || []);
+  m.replaceChildren(
+    h("h1", {}, "Tunnels"), h("p", { class: "lead" }, "WireGuard tunnels this server can send routed websites through — e.g. a VPN provider's server in another country, or another site. They run inside the container (no kernel module or special permissions). Only the websites you pick on the Routes page use them; DNS for those goes through the tunnel too."),
+    h("div", { class: "card" }, h("h3", {}, "Your tunnels"), box),
+    h("div", { class: "card" }, h("h3", {}, "Add a tunnel"),
+      h("p", { class: "sub" }, "Upload or paste a WireGuard config (.conf) — the kind VPN providers let you download, or one for another WireGuard server you run."),
+      h("div", { class: "two" }, h("div", {}, h("label", {}, "Config file"), file), h("div", {}, h("label", {}, "Name"), name)),
+      h("label", {}, "Config"), conf,
+      h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn primary", onclick: async () => {
+        try {
+          const old = name.dataset.old || "";
+          draw((await api("tunnels", { name: name.value, old, conf: conf.value })).tunnels);
+          name.value = conf.value = ""; delete name.dataset.old; file.value = ""; toast(old ? "Updated" : "Tunnel added");
+        } catch (e) { toast(e.message); }
+      } }, "Save tunnel"), h("span", { class: "sub" }, "The private key stays on this server; it is never shown again."))));
+  await refresh();
+  TIMER = setInterval(() => refresh().catch(() => {}), 5000);
 }
 
 // ---------------------------------------------------------------- settings

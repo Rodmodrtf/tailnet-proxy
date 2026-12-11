@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,8 @@ import (
 
 	"github.com/Rodmodrtf/tailnet-proxy/server/internal/proxy"
 	"github.com/Rodmodrtf/tailnet-proxy/server/internal/settings"
+	"github.com/Rodmodrtf/tailnet-proxy/server/internal/tsnode"
+	"github.com/Rodmodrtf/tailnet-proxy/server/internal/wgtun"
 )
 
 //go:embed ui
@@ -42,6 +45,9 @@ type Admin struct {
 	Base    proxy.Config // environment-only parts (data dir, socket…)
 	Cert    func() CertInfo
 	Version string
+	Node    *tsnode.Node   // embedded Tailscale node
+	Tunnels *wgtun.Manager // WireGuard tunnels
+	TSAdmin string         // port to serve this UI on the tailnet ("" = no)
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -79,6 +85,13 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/unblock", a.auth(a.unblock))
 	mux.HandleFunc("POST /api/password", a.auth(a.password))
 	mux.HandleFunc("POST /api/guide-done", a.auth(a.guideDone))
+	mux.HandleFunc("GET /api/tailscale", a.auth(a.tsGet))
+	mux.HandleFunc("POST /api/tailscale", a.auth(a.tsSet))
+	mux.HandleFunc("POST /api/tailscale/logout", a.auth(a.tsLogout))
+	mux.HandleFunc("GET /api/tunnels", a.auth(a.tunGet))
+	mux.HandleFunc("POST /api/tunnels", a.auth(a.tunSet))
+	mux.HandleFunc("POST /api/tunnels/delete", a.auth(a.tunDel))
+	mux.HandleFunc("POST /api/tunnels/toggle", a.auth(a.tunToggle))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !privateSource(r) {
 			http.Error(w, "not available", http.StatusForbidden)
@@ -254,7 +267,38 @@ func (a *Admin) password(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- data
 
-func (a *Admin) apply() { a.Proxy.SetConfig(settings.Apply(a.Store.Get(), a.Base)) }
+// Apply pushes the settings to the proxy, the Tailscale node and the tunnels.
+func (a *Admin) Apply() {
+	st := a.Store.Get()
+	a.Proxy.SetConfig(settings.Apply(st, a.Base))
+	if a.Node != nil {
+		a.Node.Apply(tsnode.Config{Enabled: st.TSEmbedded, Hostname: st.TSHostname, AuthKey: st.TSAuthKey,
+			ControlURL: st.TSControlURL, Dir: filepath.Join(a.Base.DataDir, "tailscale"), AdminPort: a.TSAdmin})
+	}
+	if a.Tunnels != nil {
+		want := map[string]string{}
+		for _, t := range st.Tunnels {
+			if t.Enabled {
+				want[t.Name] = t.Conf
+			}
+		}
+		a.Tunnels.Sync(want)
+	}
+}
+
+func (a *Admin) apply() { a.Apply() }
+
+// redact hides secrets from the settings sent to the browser.
+func redact(s settings.Settings) settings.Settings {
+	s.AdminHash = ""
+	if s.TSAuthKey != "" {
+		s.TSAuthKey = "(set)"
+	}
+	for i := range s.Tunnels {
+		s.Tunnels[i].Conf = ""
+	}
+	return s
+}
 
 func (a *Admin) status(w http.ResponseWriter, r *http.Request) {
 	s := a.Store.Get()
@@ -269,9 +313,7 @@ func (a *Admin) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) settingsGet(w http.ResponseWriter, r *http.Request) {
-	s := a.Store.Get()
-	s.AdminHash = ""
-	writeJSON(w, 200, s)
+	writeJSON(w, 200, redact(a.Store.Get()))
 }
 
 func (a *Admin) settingsSet(w http.ResponseWriter, r *http.Request) {
@@ -290,8 +332,7 @@ func (a *Admin) settingsSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.apply()
-	s.AdminHash = ""
-	writeJSON(w, 200, s)
+	writeJSON(w, 200, redact(s))
 }
 
 func (a *Admin) guideDone(w http.ResponseWriter, r *http.Request) {
@@ -355,18 +396,27 @@ func (a *Admin) userRoutes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) routesSet(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Routes []string }
+	var req struct {
+		Routes []string
+		Via    map[string]string
+	}
 	if readJSON(r, &req) != nil {
 		fail(w, 400, "bad request")
 		return
 	}
-	s, err := a.Store.Update(func(s *settings.Settings) error { s.Routes = req.Routes; return nil })
+	s, err := a.Store.Update(func(s *settings.Settings) error {
+		s.Routes = req.Routes
+		if req.Via != nil {
+			s.Via = req.Via
+		}
+		return nil
+	})
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
 	a.apply()
-	writeJSON(w, 200, map[string]any{"routes": s.Routes})
+	writeJSON(w, 200, map[string]any{"routes": s.Routes, "via": s.Via})
 }
 
 func (a *Admin) unblock(w http.ResponseWriter, r *http.Request) {
@@ -434,4 +484,188 @@ func (a *Admin) check(w http.ResponseWriter, r *http.Request) {
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// ---------------------------------------------------------------- tailscale
+
+func (a *Admin) tsGet(w http.ResponseWriter, r *http.Request) {
+	st := a.Store.Get()
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	out := map[string]any{"embedded": st.TSEmbedded, "hostname": st.TSHostname, "has_key": st.TSAuthKey != "",
+		"control_url": st.TSControlURL, "socket": a.Base.TSSocket, "admin_port": a.TSAdmin}
+	if a.Node != nil {
+		out["node"] = a.Node.Info(ctx)
+	}
+	out["status"] = a.Proxy.Tailscale(ctx)
+	writeJSON(w, 200, out)
+}
+
+func (a *Admin) tsSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Embedded   bool
+		Hostname   string
+		AuthKey    string
+		ClearKey   bool   `json:"clear_key"`
+		ControlURL string `json:"control_url"`
+	}
+	if readJSON(r, &req) != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	_, err := a.Store.Update(func(s *settings.Settings) error {
+		s.TSEmbedded, s.TSHostname, s.TSControlURL = req.Embedded, req.Hostname, req.ControlURL
+		if k := strings.TrimSpace(req.AuthKey); k != "" {
+			s.TSAuthKey = k
+		} else if req.ClearKey {
+			s.TSAuthKey = ""
+		}
+		return nil
+	})
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.apply()
+	a.tsGet(w, r)
+}
+
+func (a *Admin) tsLogout(w http.ResponseWriter, r *http.Request) {
+	if a.Node == nil {
+		fail(w, 400, "no embedded node")
+		return
+	}
+	// a used one-off key can't log in again: forget it
+	_, _ = a.Store.Update(func(s *settings.Settings) error { s.TSAuthKey = ""; return nil })
+	a.apply()
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	_ = a.Node.Logout(ctx)
+	a.tsGet(w, r)
+}
+
+// ---------------------------------------------------------------- tunnels
+
+func (a *Admin) tunGet(w http.ResponseWriter, r *http.Request) {
+	st := a.Store.Get()
+	stats := map[string]wgtun.Stats{}
+	if a.Tunnels != nil {
+		for _, x := range a.Tunnels.Stats() {
+			stats[x.Name] = x
+		}
+	}
+	used := map[string][]string{}
+	for d, t := range st.Via {
+		used[t] = append(used[t], d)
+	}
+	l := []map[string]any{}
+	for _, t := range st.Tunnels {
+		e := map[string]any{"name": t.Name, "enabled": t.Enabled, "domains": used[t.Name]}
+		if c, err := wgtun.Parse(t.Conf); err == nil {
+			e["endpoint"] = c.Peers[0].Endpoint
+			e["address"] = c.Addresses[0].String()
+			e["dns"] = c.DNS[0].String()
+		}
+		if x, ok := stats[t.Name]; ok {
+			e["stats"] = x
+		}
+		l = append(l, e)
+	}
+	writeJSON(w, 200, map[string]any{"tunnels": l})
+}
+
+func (a *Admin) tunSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name, Old, Conf string
+	}
+	if readJSON(r, &req) != nil {
+		fail(w, 400, "bad request")
+		return
+	}
+	if strings.TrimSpace(req.Conf) != "" {
+		if _, err := wgtun.Parse(req.Conf); err != nil {
+			fail(w, 400, "that WireGuard config doesn't work: "+err.Error())
+			return
+		}
+	}
+	_, err := a.Store.Update(func(s *settings.Settings) error {
+		name := strings.TrimSpace(req.Name)
+		old := req.Old
+		if old == "" {
+			if strings.TrimSpace(req.Conf) == "" {
+				return errString("paste or upload the tunnel's WireGuard config")
+			}
+			s.Tunnels = append(s.Tunnels, settings.Tunnel{Name: name, Conf: req.Conf, Enabled: true})
+			return nil
+		}
+		for i := range s.Tunnels {
+			if s.Tunnels[i].Name == old {
+				s.Tunnels[i].Name = name
+				if strings.TrimSpace(req.Conf) != "" {
+					s.Tunnels[i].Conf = req.Conf
+				}
+				for d, t := range s.Via {
+					if t == old {
+						s.Via[d] = name
+					}
+				}
+				return nil
+			}
+		}
+		return errString("no tunnel called " + old)
+	})
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.apply()
+	a.tunGet(w, r)
+}
+
+func (a *Admin) tunDel(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Name string }
+	_ = readJSON(r, &req)
+	_, err := a.Store.Update(func(s *settings.Settings) error {
+		var keep []settings.Tunnel
+		for _, t := range s.Tunnels {
+			if t.Name != req.Name {
+				keep = append(keep, t)
+			}
+		}
+		s.Tunnels = keep
+		for d, t := range s.Via {
+			if t == req.Name {
+				delete(s.Via, d) // its websites go back to this server's internet
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.apply()
+	a.tunGet(w, r)
+}
+
+func (a *Admin) tunToggle(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string
+		Enabled bool
+	}
+	_ = readJSON(r, &req)
+	_, err := a.Store.Update(func(s *settings.Settings) error {
+		for i := range s.Tunnels {
+			if s.Tunnels[i].Name == req.Name {
+				s.Tunnels[i].Enabled = req.Enabled
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	a.apply()
+	a.tunGet(w, r)
 }
