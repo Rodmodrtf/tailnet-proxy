@@ -181,10 +181,14 @@ func (c *certs) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	var err error
 	if s.TLS == "files" {
 		c.mu.Lock()
-		if c.file == nil || c.fkey != s.CertFile+"|"+s.KeyFile {
+		key := s.CertFile + "|" + s.KeyFile
+		if fi, e := os.Stat(s.CertFile); e == nil {
+			key += "|" + fi.ModTime().String() // re-read after a renewal
+		}
+		if c.file == nil || c.fkey != key {
 			var x tls.Certificate
 			if x, err = tls.LoadX509KeyPair(s.CertFile, s.KeyFile); err == nil {
-				c.file, c.fkey = &x, s.CertFile+"|"+s.KeyFile
+				c.file, c.fkey = &x, key
 			}
 		}
 		crt = c.file
