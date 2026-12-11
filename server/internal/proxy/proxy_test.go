@@ -85,6 +85,25 @@ func TestProxyEndToEnd(t *testing.T) {
 	if p, _ := hc.Get(px.URL + "/.superui/routes"); p == nil || p.StatusCode != 401 {
 		t.Fatal("routes without login must be refused")
 	}
+
+	// extension 2.2: sign the address in, then proxy without credentials
+	if r, _ := client(nil).Get(target.URL); r == nil || r.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatal("before sign-in a request without credentials must get 407")
+	}
+	req, _ = http.NewRequest("GET", px.URL+"/.superui/session", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if rr, err := hc.Do(req); err != nil || rr.StatusCode != 200 || rr.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("session: %v %v", rr, err)
+	}
+	r, err = client(nil).Get(target.URL)
+	if err != nil || r.StatusCode != 200 {
+		t.Fatalf("after sign-in: %v %v", r, err)
+	}
+	// CORS preflight for the extension
+	pre, _ := http.NewRequest("OPTIONS", px.URL+"/.superui/session", nil)
+	if rr, err := hc.Do(pre); err != nil || rr.StatusCode != 204 || rr.Header.Get("Access-Control-Allow-Headers") != "Authorization" {
+		t.Fatalf("preflight: %v %v", rr, err)
+	}
 }
 
 func TestSetupCodeAndUsers(t *testing.T) {

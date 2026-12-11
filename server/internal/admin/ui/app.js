@@ -219,7 +219,7 @@ async function settings(m) {
       h("label", {}, "Extra networks ", h("span", { class: "hint" }, "comma-separated, e.g. your LAN")), f.allow,
       h("div", { class: "two" }, h("div", {}, h("label", {}, "Tailnet DNS suffix ", h("span", { class: "hint" }, "for short names")), f.suffix), h("div", {}, h("label", {}, "DNS server"), f.dns))),
     h("div", { class: "card" }, h("h3", {}, "Logins"),
-      h("label", { class: "check" }, f.trust_ip, h("span", {}, "Remember a browser's address after it logs in (12 h)", h("div", { class: "sub" }, "Chrome's own background traffic to routed sites can't be logged in by the extension; without this you'd see Chrome's login box. Others behind the same public IP could use the proxy while you're active.")))),
+      h("label", { class: "check" }, f.trust_ip, h("span", {}, "Also remember an address after a password-prompt login (12 h)", h("div", { class: "sub" }, "The extension (2.2+) signs its browser's address in by itself, so this only matters for older extensions or manual proxy logins. Either way, others behind the same public IP could use the proxy while you're active — only for your tailnet and routes.")))),
     h("div", { class: "row" }, h("button", { class: "btn primary", onclick: async () => {
       try {
         await api("settings", { hostname: f.hostname.value, public_port: +f.public_port.value, tls: f.tls.value, acme_email: f.acme_email.value, cert_file: f.cert_file.value, key_file: f.key_file.value,

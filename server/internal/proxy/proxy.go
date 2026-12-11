@@ -260,9 +260,6 @@ func (s *Server) auth(r *http.Request) (User, bool) {
 }
 
 func (s *Server) sessionUser(ip string) (User, bool) {
-	if !s.c().TrustIP {
-		return User{}, false
-	}
 	s.mu.Lock()
 	ss, ok := s.sessions[ip]
 	if ok && time.Now().After(ss.until) {
@@ -285,6 +282,14 @@ func (s *Server) trust(ip, user string) {
 	if !s.c().TrustIP {
 		return
 	}
+	s.mu.Lock()
+	s.sessions[ip] = session{user, time.Now().Add(sessionTTL)}
+	s.mu.Unlock()
+}
+
+// signIn trusts ip for the login (explicit sign-in by the extension; works
+// whether or not TrustIP is on).
+func (s *Server) signIn(ip, user string) {
 	s.mu.Lock()
 	s.sessions[ip] = session{user, time.Now().Add(sessionTTL)}
 	s.mu.Unlock()
@@ -515,12 +520,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string) {
 	path := strings.Replace(r.URL.Path, "/.tailnet-proxy/", "/.superui/", 1)
+	// the extension calls these from its service worker without host
+	// permissions: allow it cross-origin (bearer token, no cookies)
+	if strings.HasPrefix(path, "/.superui/") {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	if r.Method == http.MethodGet && path == "/.superui/ping" {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices") {
+	if r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices" && path != "/.superui/session") {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -538,6 +555,13 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if path == "/.superui/session" {
+		// the extension (2.2+) signs this browser's address in with its
+		// token, so proxied requests need no per-request login
+		s.signIn(ip, u.Name)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "until": time.Now().Add(sessionTTL).Unix()})
+		return
+	}
 	if path == "/.superui/devices" {
 		_ = json.NewEncoder(w).Encode(map[string]any{"devices": s.devices(r.Context())})
 		return
