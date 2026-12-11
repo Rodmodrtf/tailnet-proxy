@@ -56,6 +56,7 @@ type Config struct {
 // device list go through it instead of the host's network.
 type Node interface {
 	Active() bool
+	Resolver() *net.Resolver
 	Dial(ctx context.Context, network, addr string) (net.Conn, error)
 	StatusJSON(ctx context.Context) ([]byte, error)
 }
@@ -403,6 +404,9 @@ func routeFor(host string, routes []string) (string, bool) {
 	return best, best != ""
 }
 
+// ExitPrefix marks a via that is a tailnet exit node ("exit:x25").
+const ExitPrefix = "exit:"
+
 // ViaName is where a routed domain goes out: a tunnel name, or "" for this
 // server's own internet.
 func (s *Server) ViaName(domain string) string { return s.c().Via[domain] }
@@ -499,7 +503,21 @@ func (s *Server) dial(ctx context.Context, hostport string, u User) (net.Conn, e
 	h = strings.ToLower(strings.TrimSuffix(h, "."))
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	if dom, ok := routeFor(h, s.Routes()); ok && u.Routes && net.ParseIP(h) == nil {
-		if via := s.ViaName(dom); via != "" {
+		if via := s.ViaName(dom); strings.HasPrefix(via, ExitPrefix) {
+			// out through a tailnet exit node (e.g. a router at home)
+			if !s.nodeActive() {
+				return nil, fmt.Errorf("exit node %s needs the built-in Tailscale node", strings.TrimPrefix(via, ExitPrefix))
+			}
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			ips, err := s.node.Resolver().LookupIP(ctx, "ip4", h)
+			if err != nil || len(ips) == 0 {
+				if ips, err = s.resolver.Load().LookupIP(ctx, "ip4", h); err != nil || len(ips) == 0 {
+					return nil, fmt.Errorf("%s: couldn't look it up", h)
+				}
+			}
+			return s.node.Dial(ctx, "tcp", net.JoinHostPort(ips[0].String(), p))
+		} else if via != "" {
 			var t Dialer
 			ok := false
 			if s.tunnel != nil {
@@ -678,7 +696,9 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	tun := map[string]string{}
 	for _, d := range doms {
 		tun[d] = "this server"
-		if v := s.ViaName(d); v != "" {
+		if v := s.ViaName(d); strings.HasPrefix(v, ExitPrefix) {
+			tun[d] = strings.TrimPrefix(v, ExitPrefix) + " (exit node)"
+		} else if v != "" {
 			tun[d] = v
 		}
 	}

@@ -48,6 +48,7 @@ type Admin struct {
 	Node    *tsnode.Node   // embedded Tailscale node
 	Tunnels *wgtun.Manager // WireGuard tunnels
 	TSAdmin string         // port to serve this UI on the tailnet ("" = no)
+	exitErr string
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -274,6 +275,15 @@ func (a *Admin) Apply() {
 	if a.Node != nil {
 		a.Node.Apply(tsnode.Config{Enabled: st.TSEmbedded, Hostname: st.TSHostname, AuthKey: st.TSAuthKey,
 			ControlURL: st.TSControlURL, Dir: filepath.Join(a.Base.DataDir, "tailscale"), AdminPort: a.TSAdmin})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		e := ""
+		if err := a.Node.SetExitNode(ctx, st.ExitNode()); err != nil {
+			e = err.Error()
+		}
+		a.mu.Lock()
+		a.exitErr = e
+		a.mu.Unlock()
+		cancel()
 	}
 	if a.Tunnels != nil {
 		want := map[string]string{}
@@ -496,6 +506,10 @@ func (a *Admin) tsGet(w http.ResponseWriter, r *http.Request) {
 		"control_url": st.TSControlURL, "socket": a.Base.TSSocket, "admin_port": a.TSAdmin}
 	if a.Node != nil {
 		out["node"] = a.Node.Info(ctx)
+		out["exit_nodes"] = a.Node.ExitNodes(ctx)
+		a.mu.Lock()
+		out["exit_node"], out["exit_error"] = st.ExitNode(), a.exitErr
+		a.mu.Unlock()
 	}
 	out["status"] = a.Proxy.Tailscale(ctx)
 	writeJSON(w, 200, out)

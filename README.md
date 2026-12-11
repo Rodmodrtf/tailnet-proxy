@@ -35,6 +35,10 @@ Chrome ──TLS──▶ your proxy (home, port 443) ──▶ tailnet devices 
   website, whether it leaves through this server's internet or a tunnel.
   DNS for those websites goes through the tunnel as well. If a tunnel is
   down, its websites fail rather than leak out of the server's own line.
+- **Exit nodes**: with the built-in node, a routed website can also leave
+  through a tailnet **exit node** — e.g. your router at home (superui) — so
+  it sees that device's internet connection. Only those websites use it, not
+  the server's own traffic. One exit node at a time.
 
 ## Self-host with Docker
 

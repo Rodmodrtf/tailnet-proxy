@@ -7,14 +7,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
@@ -47,6 +51,15 @@ type Node struct {
 	cfg   Config
 	admin http.Handler
 	err   string
+	exit  string // wanted exit node (machine name), "" = none
+}
+
+// ExitNode is a tailnet device that offers to be an exit node.
+type ExitNode struct {
+	Name   string `json:"name"`
+	DNS    string `json:"dns"`
+	Online bool   `json:"online"`
+	Active bool   `json:"active"` // this node uses it now
 }
 
 // New returns a node that serves admin on the tailnet when it is up.
@@ -112,6 +125,10 @@ func (n *Node) afterUp(s *tsnet.Server, cfg Config) {
 	if lc, err := s.LocalClient(); err == nil {
 		_, _ = lc.EditPrefs(ctx, &ipn.MaskedPrefs{RouteAllSet: true, Prefs: ipn.Prefs{RouteAll: true}})
 	}
+	n.mu.Lock()
+	want := n.exit
+	n.mu.Unlock()
+	_ = n.applyExit(ctx, s, want)
 	if cfg.AdminPort != "" && n.admin != nil {
 		if ln, err := s.Listen("tcp", ":"+cfg.AdminPort); err == nil {
 			go func() { _ = (&http.Server{Handler: n.admin, ReadHeaderTimeout: 10 * time.Second}).Serve(ln) }()
@@ -219,4 +236,84 @@ func (n *Node) Logout(ctx context.Context) error {
 	n.Apply(cfg) // start fresh (shows a new login link)
 	n.mu.Lock()
 	return nil
+}
+
+// SetExitNode chooses the exit node routed websites may leave through
+// (by machine name; "" clears it). Only connections the proxy sends through
+// the node use it: the server's own traffic is not affected.
+func (n *Node) SetExitNode(ctx context.Context, name string) error {
+	n.mu.Lock()
+	n.exit = name
+	s := n.srv
+	n.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return n.applyExit(ctx, s, name)
+}
+
+func (n *Node) applyExit(ctx context.Context, s *tsnet.Server, name string) error {
+	lc, err := s.LocalClient()
+	if err != nil {
+		return err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil || st.BackendState != "Running" {
+		return err
+	}
+	var id tailcfg.StableNodeID
+	if name != "" {
+		for _, p := range st.Peer {
+			if p.ExitNodeOption && sameName(p.HostName, p.DNSName, name) {
+				id = p.ID
+			}
+		}
+		if id == "" {
+			return fmt.Errorf("%s isn't an exit node on this tailnet", name)
+		}
+	}
+	prefs, err := lc.GetPrefs(ctx)
+	if err == nil && prefs.ExitNodeID == id {
+		return nil
+	}
+	_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{ExitNodeIDSet: true, ExitNodeIPSet: true, Prefs: ipn.Prefs{ExitNodeID: id}})
+	return err
+}
+
+func sameName(host, dns, name string) bool {
+	name = strings.ToLower(name)
+	short := strings.ToLower(strings.SplitN(dns, ".", 2)[0])
+	return strings.EqualFold(host, name) || short == name
+}
+
+// ExitNodes lists the tailnet devices that offer to be exit nodes.
+func (n *Node) ExitNodes(ctx context.Context) []ExitNode {
+	out := []ExitNode{}
+	s := n.server()
+	if s == nil {
+		return out
+	}
+	lc, err := s.LocalClient()
+	if err != nil {
+		return out
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return out
+	}
+	for _, p := range st.Peer {
+		if p.ExitNodeOption {
+			out = append(out, ExitNode{Name: strings.ToLower(strings.SplitN(p.DNSName, ".", 2)[0]), DNS: trimDot(p.DNSName), Online: p.Online, Active: p.ExitNode})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Resolver looks names up through the node (MagicDNS 100.100.100.100, which
+// forwards through the exit node when one is in use).
+func (n *Node) Resolver() *net.Resolver {
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return n.Dial(ctx, network, "100.100.100.100:53")
+	}}
 }

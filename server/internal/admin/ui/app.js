@@ -9,7 +9,7 @@ const h = (tag, attrs, ...kids) => {
     else if (k === "html") e.innerHTML = v;
     else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
   }
-  for (const k of kids.flat()) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
   return e;
 };
 // replaceChildren that skips empty (null/false) parts
@@ -170,19 +170,23 @@ async function logins(m) {
 
 // ---------------------------------------------------------------- routes
 async function routes(m) {
-  const [cfg, tu] = await Promise.all([api("settings"), api("tunnels")]);
+  const [cfg, tu, ts] = await Promise.all([api("settings"), api("tunnels"), api("tailscale")]);
   let list = cfg.routes || [], via = cfg.via || {};
   const tuns = (tu.tunnels || []).map((t) => t.name);
+  const nodeOn = ts.embedded && (ts.node || {}).state === "Running";
+  const exits = (ts.exit_nodes || []).map((x) => x.name);
+  for (const v of Object.values(via)) if (v.startsWith("exit:") && !exits.includes(v.slice(5))) exits.push(v.slice(5)); // keep a saved choice visible
+  const viaOpts = () => [h("option", { value: "" }, "This server's internet"), tuns.map((n) => h("option", { value: n }, "Tunnel: " + n)),
+    exits.map((n) => h("option", { value: "exit:" + n }, "Exit node: " + n))];
   const add = h("input", { placeholder: "e.g. bbc.co.uk" });
-  const addVia = h("select", {}, h("option", { value: "" }, "This server's internet"), tuns.map((n) => h("option", { value: n }, "Tunnel: " + n)));
+  const addVia = h("select", {}, viaOpts());
   const bulk = h("textarea", { placeholder: "one domain per line" });
   const box = h("div", { class: "list" });
   const save = async (next, nextVia) => {
     try { const r = await api("routes", { routes: next, via: nextVia || via }); list = r.routes || []; via = r.via || {}; draw(); toast("Saved"); } catch (e) { toast(e.message); }
   };
   const draw = () => box.replaceChildren(...(list.length ? list.map((d) => {
-    const sel = h("select", { style: "width:auto;min-width:200px", onchange: (e) => save(list, Object.assign({}, via, { [d]: e.target.value })) },
-      h("option", { value: "" }, "This server's internet"), tuns.map((n) => h("option", { value: n }, "Tunnel: " + n)));
+    const sel = h("select", { style: "width:auto;min-width:200px", onchange: (e) => save(list, Object.assign({}, via, { [d]: e.target.value })) }, viaOpts());
     sel.value = via[d] || "";
     return h("div", { class: "item" }, h("div", { class: "grow mono" }, d), sel,
       h("button", { class: "btn sm danger", title: "Remove", onclick: () => save(list.filter((x) => x !== d)) }, "Remove"));
@@ -197,7 +201,11 @@ async function routes(m) {
           const nv = Object.assign({}, via); if (addVia.value) nv[d] = addVia.value; // the server normalises the domain
           save([...list, d], nv); add.value = "";
         } }, "Add")),
-      tuns.length ? null : h("p", { class: "sub" }, "Add a WireGuard tunnel (", h("a", { href: "#tunnels" }, "Tunnels"), ") to send some websites out through a VPN instead.")),
+      h("p", { class: "sub" }, nodeOn
+        ? (exits.length ? "Exit node: the website leaves through that tailnet device's internet (e.g. your router at home). One exit node at a time. " : "No device on your tailnet offers to be an exit node yet. ")
+        : ["Exit nodes (e.g. your router at home) need the ", h("a", { href: "#tailscale" }, "built-in Tailscale node"), ". "],
+        tuns.length ? "" : ["Add a WireGuard tunnel (", h("a", { href: "#tunnels" }, "Tunnels"), ") to send websites through a VPN."]),
+      ts.exit_error ? h("p", { class: "msg bad" }, ts.exit_error) : null),
     h("div", { class: "card" }, h("h3", {}, "Routed websites"), box),
     h("details", { class: "card" }, h("summary", { style: "cursor:pointer;font-weight:650" }, "Paste many at once"),
       h("p", { class: "sub" }, "One domain per line (URLs are fine; they're trimmed to the domain). Replaces the list; tunnel choices are kept for domains still in it."), bulk,
@@ -226,6 +234,7 @@ async function tailscale(m) {
         n.auth_url ? h("div", { style: "margin-top:12px" }, h("p", { class: "sub" }, "Open this link and sign in to add this server to your tailnet (or paste an auth key above and save):"),
           h("div", { class: "row" }, h("a", { class: "btn primary", href: n.auth_url, target: "_blank", rel: "noopener" }, "Sign in to Tailscale"), h("button", { class: "btn sm", onclick: () => copy(n.auth_url) }, "Copy link"))) : null,
         ok ? h("p", { class: "sub" }, st.online + " of " + st.peers + " devices online. ", t.admin_port ? ["This page is also on your tailnet at ", h("span", { class: "mono" }, "http://" + (n.name || "tailnet-proxy") + ":" + t.admin_port), "."] : "") : null,
+        ok && t.exit_node ? h("p", { class: "sub" }, "Exit node for routed websites: ", h("b", {}, t.exit_node), t.exit_error ? h("span", { class: "msg bad" }, " — " + t.exit_error) : " (only those websites use it).") : null,
         ok ? h("p", { class: "sub" }, "Subnet routes from your tailnet are accepted; to reach those networks add them under Settings → Extra networks. In the Tailscale admin console you can turn off key expiry for this machine.") : null,
         h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn sm danger", onclick: async () => {
           if (!confirm("Log this server out of the tailnet? It forgets its identity; you'll need to sign in again.")) return;

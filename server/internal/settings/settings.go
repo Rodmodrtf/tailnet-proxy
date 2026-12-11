@@ -203,6 +203,20 @@ func Validate(s *Settings) error {
 		if t == "" || !seen[d] {
 			continue // only for routed domains
 		}
+		if strings.HasPrefix(t, proxy.ExitPrefix) {
+			name := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(t, proxy.ExitPrefix)))
+			if !nodeRe.MatchString(name) {
+				return fmt.Errorf("exit node %q isn't a machine name", name)
+			}
+			t = proxy.ExitPrefix + name
+			for _, o := range via {
+				if strings.HasPrefix(o, proxy.ExitPrefix) && o != t {
+					return fmt.Errorf("the built-in Tailscale node uses one exit node at a time — pick the same one for every website")
+				}
+			}
+			via[d] = t
+			continue
+		}
 		found := false
 		for _, tu := range s.Tunnels {
 			if tu.Name == t {
@@ -239,4 +253,14 @@ func Apply(s Settings, base proxy.Config) proxy.Config {
 		}
 	}
 	return c
+}
+
+// ExitNode is the exit node routed websites use ("" = none).
+func (s Settings) ExitNode() string {
+	for _, v := range s.Via {
+		if strings.HasPrefix(v, proxy.ExitPrefix) {
+			return strings.TrimPrefix(v, proxy.ExitPrefix)
+		}
+	}
+	return ""
 }

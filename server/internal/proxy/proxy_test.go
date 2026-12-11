@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -145,6 +146,9 @@ type fakeNode struct {
 }
 
 func (n *fakeNode) Active() bool { return true }
+func (n *fakeNode) Resolver() *net.Resolver {
+	return &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no dns") }}
+}
 func (n *fakeNode) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	n.got = append(n.got, addr)
 	var d net.Dialer
@@ -186,6 +190,13 @@ func TestViaTunnelAndNode(t *testing.T) {
 	}
 	if d := s.devices(context.Background()); len(d) != 1 || d[0].Name != "nas" || !d[0].Online {
 		t.Fatalf("devices %+v", d)
+	}
+	// out through an exit node: the node dials the looked-up address
+	s.SetConfig(Config{DataDir: t.TempDir(), Routes: []string{"localhost"}, Via: map[string]string{"localhost": "exit:x25"}})
+	node.got = nil
+	_, port, _ := net.SplitHostPort(addr)
+	if r := get("localhost:" + port); !strings.Contains(r, "via localhost") || len(node.got) != 1 || node.got[0] != "127.0.0.1:"+port {
+		t.Fatalf("exit node: %q %v", r, node.got)
 	}
 	// a tunnel that's down fails closed (no leak through this server)
 	s.SetConfig(Config{DataDir: t.TempDir(), Routes: []string{"itv.com"}, Via: map[string]string{"itv.com": "gone"}})
