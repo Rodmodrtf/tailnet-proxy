@@ -1,0 +1,46 @@
+# Tailnet Proxy, self-hosted: the proxy shares a network with its own Tailscale
+# node, so it can reach your tailnet. Forward TCP 443 on your router to this
+# machine's port 443, point TP_HOSTNAME's DNS at your public IP, then:
+#   docker compose up -d
+#   docker compose exec tailnet-proxy tailnet-proxy user add "Work laptop"
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    hostname: tailnet-proxy
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY}          # an auth key from the Tailscale admin console
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      TS_USERSPACE: "false"
+    volumes:
+      - ts-state:/var/lib/tailscale
+      - ts-socket:/var/run/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add: [net_admin, sys_module]
+    ports:
+      - "443:8443"                       # browsers connect here (TLS)
+    restart: unless-stopped
+
+  tailnet-proxy:
+    image: ghcr.io/rodmodrtf/tailnet-proxy:latest
+    build: .
+    network_mode: service:tailscale      # same network as the Tailscale node
+    depends_on: [tailscale]
+    user: "0"                            # to read the tailscaled socket
+    environment:
+      TP_HOSTNAME: ${TP_HOSTNAME}        # e.g. proxy.example.com
+      TP_ACME_EMAIL: ${TP_ACME_EMAIL:-}
+      TP_DNS: 100.100.100.100:53         # MagicDNS, for device names
+      TP_TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      # TP_ALLOW: 192.168.1.0/24         # also allow a LAN (if the node advertises/accepts it)
+      # TP_ROUTES_FILE: /data/routes.txt # websites to send through this server
+    volumes:
+      - data:/data
+      - ts-socket:/var/run/tailscale:ro
+    restart: unless-stopped
+
+volumes:
+  ts-state:
+  ts-socket:
+  data:

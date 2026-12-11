@@ -1,0 +1,512 @@
+// Package proxy is the Tailnet Proxy server: an HTTPS (TLS) web proxy that a
+// browser with the Tailnet Proxy extension uses to reach a private network —
+// typically a Tailscale tailnet — and, optionally, a list of routed websites.
+// It never proxies to anything else.
+//
+// The protocol is shared with superui (the router UI this started in):
+//   - CONNECT host:port and absolute-URI HTTP requests, with
+//     Proxy-Authorization: Basic <any name>:<token>
+//   - GET /.superui/routes   (Authorization: Bearer <token>) → routed domains
+//   - GET /.superui/devices  (Bearer) → the tailnet's devices
+//   - GET /.superui/ping     → 204, a latency probe
+package proxy
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Config is the server's configuration (see cmd/tailnet-proxy for the
+// environment variables that fill it).
+type Config struct {
+	Hostname   string       // public name of the proxy (certificate, setup codes)
+	PublicPort int          // port browsers connect to (setup codes)
+	DataDir    string       // users.json, ACME cache
+	Allow      []*net.IPNet // destinations allowed (default: the tailnet)
+	Suffix     string       // MagicDNS suffix for short names (e.g. tail1234.ts.net)
+	RoutesFile string       // optional: one domain per line, allowed through the proxy
+	DNS        string       // optional resolver host:port (e.g. 100.100.100.100:53)
+	TrustIP    bool         // remember a browser's address after it logs in (12 h)
+	TSSocket   string       // optional tailscaled socket for the device list
+	MaxConns   int
+}
+
+// DefaultAllow is the Tailscale address space.
+func DefaultAllow() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
+		_, n, _ := net.ParseCIDR(c)
+		out = append(out, n)
+	}
+	return out
+}
+
+// User is one browser login.
+type User struct {
+	Name     string `json:"name"`
+	Hash     string `json:"hash"`   // sha256 of the token
+	Routes   bool   `json:"routes"` // may use the routed websites
+	Created  int64  `json:"created"`
+	LastUsed int64  `json:"last_used,omitempty"`
+	LastIP   string `json:"last_ip,omitempty"`
+}
+
+// Server is a running proxy.
+type Server struct {
+	cfg      Config
+	mu       sync.Mutex
+	fails    map[string][]time.Time
+	sessions map[string]session
+	active   int
+	resolver *net.Resolver
+	fwd      *httputil.ReverseProxy
+}
+
+type session struct {
+	user  string
+	until time.Time
+}
+
+const (
+	failLimit  = 10
+	failWindow = 15 * time.Minute
+	sessionTTL = 12 * time.Hour
+)
+
+// New creates a server.
+func New(cfg Config) *Server {
+	if cfg.MaxConns == 0 {
+		cfg.MaxConns = 256
+	}
+	if len(cfg.Allow) == 0 {
+		cfg.Allow = DefaultAllow()
+	}
+	s := &Server{cfg: cfg, fails: map[string][]time.Time{}, sessions: map[string]session{}, resolver: net.DefaultResolver}
+	if cfg.DNS != "" {
+		s.resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, cfg.DNS)
+		}}
+	}
+	s.fwd = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.Header.Del("Proxy-Authorization")
+			pr.Out.Header.Del("Proxy-Connection")
+		},
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			u, _ := ctx.Value(userKey{}).(User)
+			return s.dial(ctx, addr, u)
+		}, MaxIdleConns: 32, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 60 * time.Second},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, "tailnet proxy: "+err.Error(), http.StatusBadGateway)
+		},
+	}
+	return s
+}
+
+type userKey struct{}
+
+// ---------------------------------------------------------------- users
+
+func (s *Server) usersPath() string { return filepath.Join(s.cfg.DataDir, "users.json") }
+
+// Users returns the logins.
+func (s *Server) Users() []User {
+	var l []User
+	b, err := os.ReadFile(s.usersPath())
+	if err == nil {
+		_ = json.Unmarshal(b, &l)
+	}
+	return l
+}
+
+func (s *Server) saveUsers(l []User) error {
+	b, _ := json.MarshalIndent(l, "", "  ")
+	if err := os.MkdirAll(s.cfg.DataDir, 0o700); err != nil {
+		return err
+	}
+	tmp := s.usersPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.usersPath())
+}
+
+// AddUser creates a login and returns its token.
+func (s *Server) AddUser(name string, routes bool) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 40 {
+		return "", fmt.Errorf("give the login a short name")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.Users()
+	for _, u := range l {
+		if strings.EqualFold(u.Name, name) {
+			return "", fmt.Errorf("%q already exists", name)
+		}
+	}
+	b := make([]byte, 20)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	tok := "tp_" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
+	h := sha256.Sum256([]byte(tok))
+	l = append(l, User{Name: name, Hash: hex.EncodeToString(h[:]), Routes: routes, Created: time.Now().Unix()})
+	return tok, s.saveUsers(l)
+}
+
+// RemoveUser deletes a login.
+func (s *Server) RemoveUser(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.Users()
+	for i, u := range l {
+		if u.Name == name {
+			for ip, ss := range s.sessions {
+				if ss.user == name {
+					delete(s.sessions, ip)
+				}
+			}
+			return s.saveUsers(append(l[:i], l[i+1:]...))
+		}
+	}
+	return fmt.Errorf("no login called %q", name)
+}
+
+// SetupCode packs what the extension needs into one pasteable string.
+func (s *Server) SetupCode(name, token string) string {
+	c := map[string]any{"h": s.cfg.Hostname, "p": s.cfg.PublicPort, "t": token, "n": name, "s": s.cfg.Suffix, "short": s.cfg.Suffix != ""}
+	b, _ := json.Marshal(c)
+	return "tailnet-proxy:" + base64.RawURLEncoding.EncodeToString(b)
+}
+
+func (s *Server) auth(r *http.Request) (User, bool) {
+	tok := ""
+	if h := r.Header.Get("Proxy-Authorization"); strings.HasPrefix(h, "Basic ") {
+		b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(h, "Basic "))
+		if err != nil {
+			return User{}, false
+		}
+		_, tok, _ = strings.Cut(string(b), ":")
+	} else if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		tok = strings.TrimPrefix(h, "Bearer ")
+	} else {
+		return User{}, false
+	}
+	sum := sha256.Sum256([]byte(tok))
+	want := hex.EncodeToString(sum[:])
+	ip := clientIP(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.Users()
+	for i, u := range l {
+		if subtle.ConstantTimeCompare([]byte(u.Hash), []byte(want)) == 1 {
+			if time.Since(time.Unix(u.LastUsed, 0)) > time.Minute || u.LastIP != ip {
+				l[i].LastUsed, l[i].LastIP = time.Now().Unix(), ip
+				_ = s.saveUsers(l)
+			}
+			return u, true
+		}
+	}
+	return User{}, false
+}
+
+func (s *Server) sessionUser(ip string) (User, bool) {
+	if !s.cfg.TrustIP {
+		return User{}, false
+	}
+	s.mu.Lock()
+	ss, ok := s.sessions[ip]
+	if ok && time.Now().After(ss.until) {
+		delete(s.sessions, ip)
+		ok = false
+	}
+	s.mu.Unlock()
+	if !ok {
+		return User{}, false
+	}
+	for _, u := range s.Users() {
+		if u.Name == ss.user {
+			return u, true
+		}
+	}
+	return User{}, false
+}
+
+func (s *Server) trust(ip, user string) {
+	if !s.cfg.TrustIP {
+		return
+	}
+	s.mu.Lock()
+	s.sessions[ip] = session{user, time.Now().Add(sessionTTL)}
+	s.mu.Unlock()
+}
+
+func (s *Server) blocked(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cut := time.Now().Add(-failWindow)
+	ts := s.fails[ip][:0]
+	for _, t := range s.fails[ip] {
+		if t.After(cut) {
+			ts = append(ts, t)
+		}
+	}
+	if len(ts) == 0 {
+		delete(s.fails, ip)
+		return false
+	}
+	s.fails[ip] = ts
+	return len(ts) >= failLimit
+}
+
+func (s *Server) fail(ip string) {
+	s.mu.Lock()
+	s.fails[ip] = append(s.fails[ip], time.Now())
+	n := len(s.fails[ip])
+	s.mu.Unlock()
+	if n == failLimit {
+		log.Printf("too many wrong logins from %s — blocked for %s", ip, failWindow)
+	}
+}
+
+// ---------------------------------------------------------------- routing
+
+// Routes reads the routed-domain list (one per line, # comments).
+func (s *Server) Routes() []string {
+	if s.cfg.RoutesFile == "" {
+		return nil
+	}
+	b, err := os.ReadFile(s.cfg.RoutesFile)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		l = strings.ToLower(strings.TrimSpace(strings.SplitN(l, "#", 2)[0]))
+		l = strings.TrimPrefix(l, "*.")
+		if l != "" && !seen[l] {
+			seen[l] = true
+			out = append(out, l)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func routed(host string, routes []string) bool {
+	for _, d := range routes {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) allowedIP(ip net.IP) bool {
+	for _, n := range s.cfg.Allow {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolve maps a host to an address the proxy may connect to.
+func (s *Server) resolve(ctx context.Context, host string, u User) (net.IP, error) {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if ip := net.ParseIP(host); ip != nil {
+		if !s.allowedIP(ip) {
+			return nil, fmt.Errorf("%s isn't an allowed address", host)
+		}
+		return ip, nil
+	}
+	if u.Routes && strings.Contains(host, ".") && routed(host, s.Routes()) {
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		ips, err := s.resolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("%s: couldn't look it up", host)
+		}
+		return ips[0], nil
+	}
+	if !strings.Contains(host, ".") && s.cfg.Suffix != "" {
+		host += "." + s.cfg.Suffix
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := s.resolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("%s: not found", host)
+	}
+	for _, a := range ips {
+		if s.allowedIP(a.IP) {
+			return a.IP, nil
+		}
+	}
+	return nil, fmt.Errorf("%s isn't on your tailnet or in the routed websites", host)
+}
+
+func (s *Server) dial(ctx context.Context, hostport string, u User) (net.Conn, error) {
+	h, p, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return nil, err
+	}
+	ip, err := s.resolve(ctx, h, u)
+	if err != nil {
+		return nil, err
+	}
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), p))
+}
+
+// ---------------------------------------------------------------- HTTP
+
+func clientIP(r *http.Request) string {
+	h, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return h
+}
+
+func (s *Server) track(d int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d > 0 && s.active >= s.cfg.MaxConns {
+		return false
+	}
+	s.active += d
+	return true
+}
+
+// ServeHTTP handles proxy requests and the extension's endpoints.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if r.Method != http.MethodConnect && !r.URL.IsAbs() {
+		s.selfEndpoint(w, r, ip)
+		return
+	}
+	if s.blocked(ip) {
+		http.Error(w, "too many wrong logins — try again later", http.StatusTooManyRequests)
+		return
+	}
+	u, ok := s.auth(r)
+	if ok && r.Header.Get("Proxy-Authorization") != "" {
+		s.trust(ip, u.Name)
+	} else if r.Header.Get("Proxy-Authorization") == "" {
+		u, ok = s.sessionUser(ip)
+	} else {
+		ok = false
+	}
+	if !ok {
+		if r.Header.Get("Proxy-Authorization") != "" {
+			s.fail(ip)
+		}
+		w.Header().Set("Proxy-Authenticate", `Basic realm="Tailnet Proxy"`)
+		http.Error(w, "proxy login required", http.StatusProxyAuthRequired)
+		return
+	}
+	if !s.track(1) {
+		http.Error(w, "proxy busy", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.track(-1)
+	if r.Method != http.MethodConnect {
+		r.Header.Del("Proxy-Authorization")
+		s.fwd.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
+		return
+	}
+	up, err := s.dial(r.Context(), r.Host, u)
+	if err != nil {
+		http.Error(w, "tailnet proxy: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer up.Close()
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "unsupported", http.StatusInternalServerError)
+		return
+	}
+	cl, buf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer cl.Close()
+	_, _ = cl.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+	done := make(chan struct{}, 2)
+	go func() {
+		if n := buf.Reader.Buffered(); n > 0 {
+			b, _ := buf.Reader.Peek(n)
+			_, _ = up.Write(b)
+		}
+		_, _ = io.Copy(up, cl)
+		if c, ok := up.(*net.TCPConn); ok {
+			_ = c.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(cl, up)
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string) {
+	path := strings.Replace(r.URL.Path, "/.tailnet-proxy/", "/.superui/", 1)
+	if r.Method == http.MethodGet && path == "/.superui/ping" {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices") {
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
+	if s.blocked(ip) {
+		http.Error(w, "too many wrong logins — try again later", http.StatusTooManyRequests)
+		return
+	}
+	u, ok := s.auth(r)
+	if !ok {
+		if r.Header.Get("Authorization") != "" {
+			s.fail(ip)
+		}
+		http.Error(w, "login required", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if path == "/.superui/devices" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"devices": s.devices(r.Context())})
+		return
+	}
+	doms := []string{}
+	if u.Routes {
+		doms = append(doms, s.Routes()...)
+	}
+	tun := map[string]string{}
+	for _, d := range doms {
+		tun[d] = "this server"
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"domains": doms, "tunnels": tun, "port": s.cfg.PublicPort, "suffix": s.cfg.Suffix,
+		"routes": map[bool]string{true: "all", false: "none"}[u.Routes]})
+}
