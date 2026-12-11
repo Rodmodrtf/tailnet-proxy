@@ -21,10 +21,17 @@
 //	TP_DNS          resolver host:port (e.g. 100.100.100.100:53 for MagicDNS)
 //	TP_TS_SOCKET    tailscaled socket (device list, DNS suffix)
 //	TP_TRUST_IP     remember a browser's address after it logs in (default true)
+//	TP_ADMIN_LISTEN admin web UI (default :8080; "off" disables). It answers
+//	                only private addresses (LAN, tailnet, loopback).
+//
+// After the first start, the admin web UI's settings (DATA/settings.json)
+// take over from TP_HOSTNAME … TP_TRUST_IP.
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -34,12 +41,18 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/Rodmodrtf/tailnet-proxy/server/internal/admin"
 	"github.com/Rodmodrtf/tailnet-proxy/server/internal/proxy"
+	"github.com/Rodmodrtf/tailnet-proxy/server/internal/settings"
 )
+
+// Version is set at build time (-ldflags "-X main.Version=…").
+var Version = "dev"
 
 func env(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -77,15 +90,34 @@ func config() (proxy.Config, error) {
 	return c, nil
 }
 
+// envSettings seeds settings.json on the first start.
+func envSettings(c proxy.Config) settings.Settings {
+	s := settings.Settings{Hostname: c.Hostname, PublicPort: c.PublicPort, TLS: env("TP_TLS", "acme"), ACMEEmail: env("TP_ACME_EMAIL", ""),
+		CertFile: env("TP_CERT_FILE", ""), KeyFile: env("TP_KEY_FILE", ""), Suffix: c.Suffix, DNS: c.DNS, TrustIP: c.TrustIP}
+	for _, x := range strings.Split(env("TP_ALLOW", ""), ",") {
+		if x = strings.TrimSpace(x); x != "" {
+			s.Allow = append(s.Allow, x)
+		}
+	}
+	_ = settings.Validate(&s)
+	return s
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	cfg, err := config()
 	if err != nil {
 		log.Fatal(err)
 	}
+	store, err := settings.Open(cfg.DataDir, envSettings(cfg))
+	if err != nil {
+		log.Fatal(err)
+	}
+	base := cfg
+	cfg = settings.Apply(store.Get(), base)
 	args := os.Args[1:]
 	if len(args) == 0 || args[0] == "serve" {
-		serve(cfg)
+		serve(cfg, base, store)
 		return
 	}
 	if args[0] != "user" || len(args) < 2 {
@@ -103,7 +135,7 @@ func main() {
 			log.Fatal(err)
 		}
 		if cfg.Hostname == "" {
-			log.Fatal("set TP_HOSTNAME first (the setup code contains it)")
+			log.Fatal("set the hostname first (admin web UI → Settings, or TP_HOSTNAME)")
 		}
 		fmt.Printf("Login %q created. Shown once — keep it safe.\n\nToken:      %s\nSetup code: %s\n\nPaste the setup code into the Tailnet Proxy extension (Settings).\n", args[2], tok, s.SetupCode(args[2], tok))
 	case "list":
@@ -132,33 +164,88 @@ func usage() {
 	os.Exit(2)
 }
 
-func serve(cfg proxy.Config) {
-	if cfg.Hostname == "" {
-		log.Fatal("TP_HOSTNAME is required (the public name browsers connect to)")
+// certs picks the certificate per connection from the current settings, and
+// remembers what was served (for the admin page).
+type certs struct {
+	store *settings.Store
+	acme  *autocert.Manager
+	mu    sync.Mutex
+	info  admin.CertInfo
+	file  *tls.Certificate
+	fkey  string
+}
+
+func (c *certs) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	s := c.store.Get()
+	var crt *tls.Certificate
+	var err error
+	if s.TLS == "files" {
+		c.mu.Lock()
+		if c.file == nil || c.fkey != s.CertFile+"|"+s.KeyFile {
+			var x tls.Certificate
+			if x, err = tls.LoadX509KeyPair(s.CertFile, s.KeyFile); err == nil {
+				c.file, c.fkey = &x, s.CertFile+"|"+s.KeyFile
+			}
+		}
+		crt = c.file
+		c.mu.Unlock()
+	} else {
+		c.acme.Email = s.ACMEEmail
+		crt, err = c.acme.GetCertificate(hello)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		if !strings.Contains(err.Error(), "acme/autocert: missing server name") {
+			c.info.Error = err.Error()
+		}
+		return nil, err
+	}
+	if crt != nil {
+		leaf := crt.Leaf
+		if leaf == nil && len(crt.Certificate) > 0 {
+			leaf, _ = x509.ParseCertificate(crt.Certificate[0])
+		}
+		if leaf != nil && hello.ServerName == s.Hostname {
+			c.info = admin.CertInfo{Until: leaf.NotAfter.Unix()}
+			if len(leaf.Issuer.Organization) > 0 {
+				c.info.Issuer = leaf.Issuer.Organization[0]
+			}
+		}
+	}
+	return crt, nil
+}
+
+func (c *certs) status() admin.CertInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.info
+}
+
+func serve(cfg, base proxy.Config, store *settings.Store) {
 	s := proxy.New(cfg)
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
-	switch env("TP_TLS", "acme") {
-	case "acme":
-		m := &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(cfg.Hostname),
-			Cache:      autocert.DirCache(cfg.DataDir + "/acme"),
-			Email:      env("TP_ACME_EMAIL", ""),
-		}
-		tlsCfg.GetCertificate = m.GetCertificate
-		tlsCfg.NextProtos = append(tlsCfg.NextProtos, "acme-tls/1") // TLS-ALPN-01 on the same port
-		if hp := env("TP_HTTP_LISTEN", ""); hp != "" {              // optional HTTP-01 on port 80
-			go func() { log.Println(http.ListenAndServe(hp, m.HTTPHandler(nil))) }()
-		}
-	case "files":
-		cert, err := tls.LoadX509KeyPair(env("TP_CERT_FILE", ""), env("TP_KEY_FILE", ""))
-		if err != nil {
-			log.Fatalf("TP_CERT_FILE/TP_KEY_FILE: %v", err)
-		}
-		tlsCfg.Certificates = []tls.Certificate{cert}
-	default:
-		log.Fatal("TP_TLS must be acme or files")
+	cs := &certs{store: store}
+	cs.acme = &autocert.Manager{
+		Prompt: autocert.AcceptTOS,
+		Cache:  autocert.DirCache(cfg.DataDir + "/acme"),
+		HostPolicy: func(_ context.Context, host string) error {
+			if h := store.Get().Hostname; h != "" && strings.EqualFold(host, h) {
+				return nil
+			}
+			return fmt.Errorf("unknown host %q", host)
+		},
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1", "acme-tls/1"}, GetCertificate: cs.get}
+	if hp := env("TP_HTTP_LISTEN", ""); hp != "" { // optional HTTP-01 on port 80
+		go func() { log.Println(http.ListenAndServe(hp, cs.acme.HTTPHandler(nil))) }()
+	}
+	if al := env("TP_ADMIN_LISTEN", ":8080"); al != "off" {
+		a := &admin.Admin{Store: store, Proxy: s, Base: base, Cert: cs.status, Version: Version}
+		go func() {
+			srv := &http.Server{Addr: al, Handler: a.Handler(), ReadHeaderTimeout: 10 * time.Second}
+			log.Printf("admin web UI on %s (LAN/tailnet only)", al)
+			log.Println(srv.ListenAndServe())
+		}()
 	}
 	ln, err := net.Listen("tcp", env("TP_LISTEN", ":8443"))
 	if err != nil {
@@ -166,7 +253,11 @@ func serve(cfg proxy.Config) {
 	}
 	srv := &http.Server{Handler: s, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute,
 		ErrorLog: log.New(io.Discard, "", 0)}
-	log.Printf("Tailnet Proxy on %s for %s (browsers use port %d); %d login(s)", ln.Addr(), cfg.Hostname, cfg.PublicPort, len(s.Users()))
+	h := store.Get().Hostname
+	if h == "" {
+		h = "(not set yet — open the admin web UI)"
+	}
+	log.Printf("Tailnet Proxy %s on %s for %s; %d login(s)", Version, ln.Addr(), h, len(s.Users()))
 	if err := srv.Serve(tls.NewListener(ln, tlsCfg)); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

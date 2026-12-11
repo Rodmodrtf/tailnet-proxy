@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,6 +48,7 @@ type Config struct {
 	TrustIP    bool         // remember a browser's address after it logs in (12 h)
 	TSSocket   string       // optional tailscaled socket for the device list
 	MaxConns   int
+	Routes     []string // routed websites (domains), in addition to RoutesFile
 }
 
 // DefaultAllow is the Tailscale address space.
@@ -71,13 +73,50 @@ type User struct {
 
 // Server is a running proxy.
 type Server struct {
-	cfg      Config
+	cfgp     atomic.Pointer[Config]
+	autoSfx  atomic.Value // tailnet DNS suffix learned from tailscaled
 	mu       sync.Mutex
 	fails    map[string][]time.Time
 	sessions map[string]session
 	active   int
-	resolver *net.Resolver
+	resolver atomic.Pointer[net.Resolver]
 	fwd      *httputil.ReverseProxy
+	started  time.Time
+}
+
+// c returns the current configuration.
+func (s *Server) c() Config { return *s.cfgp.Load() }
+
+// Config returns the current configuration.
+func (s *Server) Config() Config { return s.c() }
+
+// SetConfig replaces the configuration (takes effect for new connections).
+func (s *Server) SetConfig(cfg Config) {
+	if cfg.MaxConns == 0 {
+		cfg.MaxConns = 256
+	}
+	if len(cfg.Allow) == 0 {
+		cfg.Allow = DefaultAllow()
+	}
+	r := net.DefaultResolver
+	if cfg.DNS != "" {
+		dns := cfg.DNS
+		r = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, dns)
+		}}
+	}
+	s.resolver.Store(r)
+	s.cfgp.Store(&cfg)
+}
+
+// Suffix is the tailnet DNS suffix: configured, else learned from tailscaled.
+func (s *Server) Suffix() string {
+	if c := s.c(); c.Suffix != "" {
+		return c.Suffix
+	}
+	v, _ := s.autoSfx.Load().(string)
+	return v
 }
 
 type session struct {
@@ -93,19 +132,8 @@ const (
 
 // New creates a server.
 func New(cfg Config) *Server {
-	if cfg.MaxConns == 0 {
-		cfg.MaxConns = 256
-	}
-	if len(cfg.Allow) == 0 {
-		cfg.Allow = DefaultAllow()
-	}
-	s := &Server{cfg: cfg, fails: map[string][]time.Time{}, sessions: map[string]session{}, resolver: net.DefaultResolver}
-	if cfg.DNS != "" {
-		s.resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, cfg.DNS)
-		}}
-	}
+	s := &Server{fails: map[string][]time.Time{}, sessions: map[string]session{}, started: time.Now()}
+	s.SetConfig(cfg)
 	s.fwd = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.Header.Del("Proxy-Authorization")
@@ -126,7 +154,7 @@ type userKey struct{}
 
 // ---------------------------------------------------------------- users
 
-func (s *Server) usersPath() string { return filepath.Join(s.cfg.DataDir, "users.json") }
+func (s *Server) usersPath() string { return filepath.Join(s.c().DataDir, "users.json") }
 
 // Users returns the logins.
 func (s *Server) Users() []User {
@@ -140,7 +168,7 @@ func (s *Server) Users() []User {
 
 func (s *Server) saveUsers(l []User) error {
 	b, _ := json.MarshalIndent(l, "", "  ")
-	if err := os.MkdirAll(s.cfg.DataDir, 0o700); err != nil {
+	if err := os.MkdirAll(s.c().DataDir, 0o700); err != nil {
 		return err
 	}
 	tmp := s.usersPath() + ".tmp"
@@ -194,7 +222,8 @@ func (s *Server) RemoveUser(name string) error {
 
 // SetupCode packs what the extension needs into one pasteable string.
 func (s *Server) SetupCode(name, token string) string {
-	c := map[string]any{"h": s.cfg.Hostname, "p": s.cfg.PublicPort, "t": token, "n": name, "s": s.cfg.Suffix, "short": s.cfg.Suffix != ""}
+	cf := s.c()
+	c := map[string]any{"h": cf.Hostname, "p": cf.PublicPort, "t": token, "n": name, "s": s.Suffix(), "short": s.Suffix() != ""}
 	b, _ := json.Marshal(c)
 	return "tailnet-proxy:" + base64.RawURLEncoding.EncodeToString(b)
 }
@@ -231,7 +260,7 @@ func (s *Server) auth(r *http.Request) (User, bool) {
 }
 
 func (s *Server) sessionUser(ip string) (User, bool) {
-	if !s.cfg.TrustIP {
+	if !s.c().TrustIP {
 		return User{}, false
 	}
 	s.mu.Lock()
@@ -253,7 +282,7 @@ func (s *Server) sessionUser(ip string) (User, bool) {
 }
 
 func (s *Server) trust(ip, user string) {
-	if !s.cfg.TrustIP {
+	if !s.c().TrustIP {
 		return
 	}
 	s.mu.Lock()
@@ -291,20 +320,20 @@ func (s *Server) fail(ip string) {
 
 // ---------------------------------------------------------------- routing
 
-// Routes reads the routed-domain list (one per line, # comments).
+// Routes is the routed-domain list: the configured ones plus RoutesFile
+// (one per line, # comments).
 func (s *Server) Routes() []string {
-	if s.cfg.RoutesFile == "" {
-		return nil
-	}
-	b, err := os.ReadFile(s.cfg.RoutesFile)
-	if err != nil {
-		return nil
+	c := s.c()
+	lines := append([]string{}, c.Routes...)
+	if c.RoutesFile != "" {
+		if b, err := os.ReadFile(c.RoutesFile); err == nil {
+			lines = append(lines, strings.Split(string(b), "\n")...)
+		}
 	}
 	seen := map[string]bool{}
 	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		l = strings.ToLower(strings.TrimSpace(strings.SplitN(l, "#", 2)[0]))
-		l = strings.TrimPrefix(l, "*.")
+	for _, l := range lines {
+		l = NormDomain(strings.SplitN(l, "#", 2)[0])
 		if l != "" && !seen[l] {
 			seen[l] = true
 			out = append(out, l)
@@ -312,6 +341,20 @@ func (s *Server) Routes() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// NormDomain lower-cases a domain and strips "*.", a scheme or a path.
+func NormDomain(d string) string {
+	d = strings.ToLower(strings.TrimSpace(d))
+	d = strings.TrimPrefix(strings.TrimPrefix(d, "https://"), "http://")
+	if i := strings.IndexAny(d, "/:"); i >= 0 {
+		d = d[:i]
+	}
+	d = strings.TrimSuffix(strings.TrimPrefix(d, "*."), ".")
+	if strings.Count(d, ".") >= 2 { // www.bbc.co.uk -> bbc.co.uk (covers www too)
+		d = strings.TrimPrefix(d, "www.")
+	}
+	return d
 }
 
 func routed(host string, routes []string) bool {
@@ -324,7 +367,7 @@ func routed(host string, routes []string) bool {
 }
 
 func (s *Server) allowedIP(ip net.IP) bool {
-	for _, n := range s.cfg.Allow {
+	for _, n := range s.c().Allow {
 		if n.Contains(ip) {
 			return true
 		}
@@ -344,18 +387,18 @@ func (s *Server) resolve(ctx context.Context, host string, u User) (net.IP, erro
 	if u.Routes && strings.Contains(host, ".") && routed(host, s.Routes()) {
 		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		ips, err := s.resolver.LookupIP(ctx, "ip", host)
+		ips, err := s.resolver.Load().LookupIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("%s: couldn't look it up", host)
 		}
 		return ips[0], nil
 	}
-	if !strings.Contains(host, ".") && s.cfg.Suffix != "" {
-		host += "." + s.cfg.Suffix
+	if sfx := s.Suffix(); !strings.Contains(host, ".") && sfx != "" {
+		host += "." + sfx
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := s.resolver.LookupIPAddr(ctx, host)
+	ips, err := s.resolver.Load().LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("%s: not found", host)
 	}
@@ -390,7 +433,7 @@ func clientIP(r *http.Request) string {
 func (s *Server) track(d int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if d > 0 && s.active >= s.cfg.MaxConns {
+	if d > 0 && s.active >= s.c().MaxConns {
 		return false
 	}
 	s.active += d
@@ -507,6 +550,53 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	for _, d := range doms {
 		tun[d] = "this server"
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"domains": doms, "tunnels": tun, "port": s.cfg.PublicPort, "suffix": s.cfg.Suffix,
+	_ = json.NewEncoder(w).Encode(map[string]any{"domains": doms, "tunnels": tun, "port": s.c().PublicPort, "suffix": s.Suffix(),
 		"routes": map[bool]string{true: "all", false: "none"}[u.Routes]})
+}
+
+// Status is a snapshot for the admin page.
+type Status struct {
+	Started  int64    `json:"started"`
+	Active   int      `json:"active"`
+	Blocked  []string `json:"blocked"`
+	Sessions int      `json:"sessions"`
+}
+
+// Stats returns the current status.
+func (s *Server) Stats() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Status{Started: s.started.Unix(), Active: s.active, Blocked: []string{}}
+	for ip, ts := range s.fails {
+		if len(ts) >= failLimit {
+			st.Blocked = append(st.Blocked, ip)
+		}
+	}
+	for _, ss := range s.sessions {
+		if time.Now().Before(ss.until) {
+			st.Sessions++
+		}
+	}
+	return st
+}
+
+// Unblock clears all login blocks.
+func (s *Server) Unblock() {
+	s.mu.Lock()
+	s.fails = map[string][]time.Time{}
+	s.mu.Unlock()
+}
+
+// SetUserRoutes allows or denies a login the routed websites.
+func (s *Server) SetUserRoutes(name string, routes bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.Users()
+	for i := range l {
+		if l[i].Name == name {
+			l[i].Routes = routes
+			return s.saveUsers(l)
+		}
+	}
+	return fmt.Errorf("no login called %q", name)
 }

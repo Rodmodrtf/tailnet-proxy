@@ -32,38 +32,46 @@ Chrome ──TLS──▶ your proxy (home, port 443) ──▶ tailnet devices 
 You need: a machine at home with Docker, a domain name pointing at your home
 IP, and TCP 443 forwarded from your router to that machine.
 
-1. Create a Tailscale auth key (admin console → Settings → Keys).
-2. Copy `docker-compose.yml` and `.env.example` (as `.env`), fill in
-   `TS_AUTHKEY`, `TP_HOSTNAME` (e.g. `proxy.example.com`) and `TP_ACME_EMAIL`.
-3. `docker compose up -d` — the proxy joins your tailnet and gets its
-   certificate on first connection.
-4. Create a login for each browser:
+1. Create a Tailscale auth key (admin console → Settings → Keys) and put it in
+   `.env` as `TS_AUTHKEY=…` (see `.env.example`).
+2. `docker compose up -d` — the proxy joins your tailnet.
+3. Open the **admin web UI** at `http://tailnet-proxy:8080` from a tailnet
+   device (or `http://<this machine>:8080` on your LAN). It answers only
+   private addresses. The **setup guide** walks you through:
+   1. an admin password,
+   2. the public hostname and port,
+   3. a check of DNS, the port forward and the certificate (Let's Encrypt,
+      automatic),
+   4. the first login — its **setup code** goes into the extension
+      (Settings → paste → Save).
 
-   ```
-   docker compose exec tailnet-proxy tailnet-proxy user add "Work laptop"
-   ```
+The web UI also has an overview (Tailscale, certificate, connections, blocked
+addresses), **logins** (add, remove, allow routed websites per login),
+**routes** (websites sent through this server) and **settings**.
 
-   It prints a **setup code** (shown once).
-5. In the Tailnet Proxy extension open **Settings**, paste the code, **Save**.
+Logins can also be managed from the command line:
+`docker compose exec tailnet-proxy tailnet-proxy user add "Work laptop"`
+(`user list`, `user rm NAME`).
 
-Other commands: `tailnet-proxy user list`, `tailnet-proxy user rm NAME`.
+### Environment
 
-### Configuration (environment)
+Settings live in `/data/settings.json` once the web UI has saved them; these
+variables only seed the first start:
 
 | Variable | Default | |
 |---|---|---|
-| `TP_HOSTNAME` | — | public name browsers connect to (required) |
-| `TP_LISTEN` | `:8443` | listen address inside the container |
+| `TP_HOSTNAME` | — | public name browsers connect to |
 | `TP_PUBLIC_PORT` | `443` | port browsers use |
-| `TP_TLS` | `acme` | `acme` (Let's Encrypt) or `files` |
-| `TP_CERT_FILE` / `TP_KEY_FILE` | | certificate when `TP_TLS=files` |
+| `TP_TLS` | `acme` | `acme` (Let's Encrypt) or `files` (`TP_CERT_FILE`, `TP_KEY_FILE`) |
 | `TP_ACME_EMAIL` | | Let's Encrypt contact |
 | `TP_ALLOW` | | extra destination networks (CIDRs), e.g. your LAN |
-| `TP_ROUTES_FILE` | | websites to send through the server, one per line |
 | `TP_DNS` | | resolver, e.g. `100.100.100.100:53` (MagicDNS) |
-| `TP_TS_SOCKET` | | tailscaled socket: device list + DNS suffix |
 | `TP_SUFFIX` | auto | tailnet DNS suffix for short names |
-| `TP_TRUST_IP` | `true` | after a browser logs in, trust its address for 12 h (Chrome's own background requests can't be answered by an extension) |
+| `TP_TRUST_IP` | `true` | trust a browser's address for 12 h after it logs in |
+
+Always from the environment: `TP_LISTEN` (`:8443`), `TP_ADMIN_LISTEN`
+(`:8080`, `off` disables), `TP_DATA` (`/data`), `TP_TS_SOCKET` (tailscaled
+socket: device list + suffix), `TP_ROUTES_FILE` (extra routed domains).
 
 ## Protocol
 
