@@ -108,7 +108,7 @@ function loginScreen() { authCard("Sign in", "Manage your Tailnet Proxy server."
 async function overview(m) {
   await drawOverview(m);
   TIMER = setInterval(() => drawOverview(m).catch(() => {}), 10000);
-  api("update").then((u) => { if (u.newer) m.prepend(h("div", { class: "banner" }, "Version " + u.latest + " is out (this server runs " + u.current + "). Update: change the image tag in docker-compose.yml, then docker compose pull && docker compose up -d.")); }).catch(() => {});
+  api("update").then((u) => { if (u.newer) m.prepend(h("div", { class: "banner" }, "Version " + u.latest + " is out (this server runs " + u.current + "). Update: docker compose pull && docker compose up -d (if docker-compose.yml names a version tag, change it first).")); }).catch(() => {});
 }
 async function drawOverview(m) {
   const [s, cfg] = await Promise.all([api("status"), api("settings")]);
