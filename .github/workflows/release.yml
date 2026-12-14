@@ -2,17 +2,32 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: # dry run: build everything, push nothing
 permissions:
-  contents: read
+  contents: write # attach binaries to the GitHub release
   packages: write
 jobs:
   image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      # Go cross-compiles both architectures natively in seconds; the image
+      # only copies the binary in, so no QEMU emulation is needed
+      - name: Cross-compile
+        run: |
+          mkdir -p dist/data
+          for a in amd64 arm64; do
+            (cd server && CGO_ENABLED=0 GOOS=linux GOARCH=$a go build -trimpath \
+              -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME}" -o ../dist/tailnet-proxy-linux-$a ./cmd/tailnet-proxy)
+          done
+          (cd dist && sha256sum tailnet-proxy-linux-* > SHA256SUMS)
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -20,9 +35,16 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          file: Dockerfile.release
           platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: VERSION=${{ github.ref_name }}
+          push: ${{ github.event_name == 'push' }}
           tags: |
             ghcr.io/rodmodrtf/tailnet-proxy:latest
             ghcr.io/rodmodrtf/tailnet-proxy:${{ github.ref_name }}
+      - name: GitHub release with the binaries
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/tailnet-proxy-linux-amd64 dist/tailnet-proxy-linux-arm64 dist/SHA256SUMS --clobber

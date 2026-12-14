@@ -1,0 +1,13 @@
+# Release image from binaries cross-compiled by the workflow (no compiling
+# under emulation): dist/tailnet-proxy-linux-<arch>. To build from source,
+# use the Dockerfile instead.
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETARCH
+COPY dist/tailnet-proxy-linux-${TARGETARCH} /usr/local/bin/tailnet-proxy
+# a new volume takes this directory's owner: writable by the nonroot user
+COPY --chown=65532:65532 dist/data /data
+ENV TP_DATA=/data TP_LISTEN=:8443 TP_ADMIN_LISTEN=:8080
+VOLUME /data
+EXPOSE 8443 8080
+ENTRYPOINT ["/usr/local/bin/tailnet-proxy"]
+CMD ["serve"]
