@@ -335,6 +335,7 @@ func (a *Admin) settingsSet(w http.ResponseWriter, r *http.Request) {
 	s, err := a.Store.Update(func(s *settings.Settings) error {
 		s.Hostname, s.PublicPort, s.TLS, s.ACMEEmail = in.Hostname, in.PublicPort, in.TLS, in.ACMEEmail
 		s.CertFile, s.KeyFile, s.Allow, s.Suffix, s.DNS, s.TrustIP = in.CertFile, in.KeyFile, in.Allow, in.Suffix, in.DNS, in.TrustIP
+		s.NoAddressSignIn = in.NoAddressSignIn
 		return nil
 	})
 	if err != nil {

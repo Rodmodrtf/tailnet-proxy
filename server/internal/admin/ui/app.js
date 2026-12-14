@@ -326,6 +326,7 @@ async function settings(m) {
     suffix: h("input", { value: c.suffix || "", placeholder: "auto (e.g. tail1234.ts.net)" }),
     dns: h("input", { value: c.dns || "", placeholder: "system (e.g. 100.100.100.100)" }),
     trust_ip: h("input", { type: "checkbox", checked: c.trust_ip }),
+    addr: h("input", { type: "checkbox", checked: !c.no_address_signin }),
   };
   f.tls.value = c.tls || "acme";
   const files = h("div", {}, h("div", { class: "two" }, h("div", {}, h("label", {}, "Certificate file"), f.cert_file), h("div", {}, h("label", {}, "Key file"), f.key_file)));
@@ -344,11 +345,12 @@ async function settings(m) {
       h("label", {}, "Extra networks ", h("span", { class: "hint" }, "comma-separated, e.g. your LAN")), f.allow,
       h("div", { class: "two" }, h("div", {}, h("label", {}, "Tailnet DNS suffix ", h("span", { class: "hint" }, "for short names")), f.suffix), h("div", {}, h("label", {}, "DNS server"), f.dns))),
     h("div", { class: "card" }, h("h3", {}, "Logins"),
+      h("label", { class: "check" }, f.addr, h("span", {}, "Allow sign-in by address", h("div", { class: "sub" }, "Extensions 2.2–2.3 (and 2.4 without secure login) sign their browser's public address in, and anyone else behind that address can then use the proxy. Turn this off once every browser uses secure login (extension 2.4+: Settings → Use secure login); then each connection must carry its login."))),
       h("label", { class: "check" }, f.trust_ip, h("span", {}, "Also remember an address after a password-prompt login (12 h)", h("div", { class: "sub" }, "The extension (2.2+) signs its browser's address in by itself, so this only matters for older extensions or manual proxy logins. Either way, others behind the same public IP could use the proxy while you're active — only for your tailnet and routes.")))),
     h("div", { class: "row" }, h("button", { class: "btn primary", onclick: async () => {
       try {
         await api("settings", { hostname: f.hostname.value, public_port: +f.public_port.value, tls: f.tls.value, acme_email: f.acme_email.value, cert_file: f.cert_file.value, key_file: f.key_file.value,
-          allow: f.allow.value.split(/[ ,]+/).filter(Boolean), suffix: f.suffix.value, dns: f.dns.value, trust_ip: f.trust_ip.checked });
+          allow: f.allow.value.split(/[ ,]+/).filter(Boolean), suffix: f.suffix.value, dns: f.dns.value, trust_ip: f.trust_ip.checked, no_address_signin: !f.addr.checked });
         toast("Saved");
       } catch (e) { toast(e.message); }
     } }, "Save settings")),

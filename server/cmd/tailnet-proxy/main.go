@@ -69,14 +69,15 @@ func env(k, def string) string {
 
 func config() (proxy.Config, error) {
 	c := proxy.Config{
-		Hostname:   strings.ToLower(env("TP_HOSTNAME", "")),
-		DataDir:    env("TP_DATA", "/data"),
-		Suffix:     strings.TrimSuffix(env("TP_SUFFIX", ""), "."),
-		RoutesFile: env("TP_ROUTES_FILE", ""),
-		DNS:        env("TP_DNS", ""),
-		TSSocket:   env("TP_TS_SOCKET", ""),
-		TrustIP:    env("TP_TRUST_IP", "true") != "false",
-		Allow:      proxy.DefaultAllow(),
+		Hostname:        strings.ToLower(env("TP_HOSTNAME", "")),
+		DataDir:         env("TP_DATA", "/data"),
+		Suffix:          strings.TrimSuffix(env("TP_SUFFIX", ""), "."),
+		RoutesFile:      env("TP_ROUTES_FILE", ""),
+		DNS:             env("TP_DNS", ""),
+		TSSocket:        env("TP_TS_SOCKET", ""),
+		TrustIP:         env("TP_TRUST_IP", "true") != "false",
+		NoAddressSignIn: env("TP_ADDRESS_SIGNIN", "true") == "false",
+		Allow:           proxy.DefaultAllow(),
 	}
 	p, err := strconv.Atoi(env("TP_PUBLIC_PORT", "443"))
 	if err != nil || p < 1 || p > 65535 {
@@ -99,7 +100,7 @@ func config() (proxy.Config, error) {
 // envSettings seeds settings.json on the first start.
 func envSettings(c proxy.Config) settings.Settings {
 	s := settings.Settings{Hostname: c.Hostname, PublicPort: c.PublicPort, TLS: env("TP_TLS", "acme"), ACMEEmail: env("TP_ACME_EMAIL", ""),
-		CertFile: env("TP_CERT_FILE", ""), KeyFile: env("TP_KEY_FILE", ""), Suffix: c.Suffix, DNS: c.DNS, TrustIP: c.TrustIP,
+		CertFile: env("TP_CERT_FILE", ""), KeyFile: env("TP_KEY_FILE", ""), Suffix: c.Suffix, DNS: c.DNS, TrustIP: c.TrustIP, NoAddressSignIn: c.NoAddressSignIn,
 		TSAuthKey: env("TP_TS_AUTHKEY", ""), TSHostname: env("TP_TS_HOSTNAME", "")}
 	s.TSEmbedded = s.TSAuthKey != "" || env("TP_TS_EMBEDDED", "") == "true"
 	for _, x := range strings.Split(env("TP_ALLOW", ""), ",") {

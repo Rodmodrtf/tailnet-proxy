@@ -27,7 +27,10 @@ type Settings struct {
 	Suffix     string   `json:"suffix"`
 	DNS        string   `json:"dns"`
 	TrustIP    bool     `json:"trust_ip"`
-	Routes     []string `json:"routes"`
+	// NoAddressSignIn: never trust a browser's address; every proxy
+	// connection must carry the login (extension 2.4+ "secure login")
+	NoAddressSignIn bool     `json:"no_address_signin,omitempty"`
+	Routes          []string `json:"routes"`
 	// Via sends a routed domain out through a WireGuard tunnel (by name)
 	// instead of this server's own internet.
 	Via map[string]string `json:"via,omitempty"`
@@ -246,6 +249,7 @@ func Apply(s Settings, base proxy.Config) proxy.Config {
 	c := base
 	c.Hostname, c.PublicPort, c.Suffix, c.DNS, c.TrustIP, c.Routes = s.Hostname, s.PublicPort, s.Suffix, s.DNS, s.TrustIP, s.Routes
 	c.Via = s.Via
+	c.NoAddressSignIn = s.NoAddressSignIn
 	c.Allow = proxy.DefaultAllow()
 	for _, a := range s.Allow {
 		if _, n, err := net.ParseCIDR(a); err == nil {

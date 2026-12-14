@@ -94,6 +94,7 @@ variables only seed the first start:
 | `TP_DNS` | | resolver, e.g. `100.100.100.100:53` (MagicDNS) |
 | `TP_SUFFIX` | auto | tailnet DNS suffix for short names |
 | `TP_TRUST_IP` | `true` | trust a browser's address for 12 h after it logs in |
+| `TP_ADDRESS_SIGNIN` | `true` | `false`: never trust a browser's address; every connection must carry its login (extension 2.4+ secure login) |
 | `TP_TS_AUTHKEY` | | join the tailnet with the built-in node using this key |
 | `TP_TS_EMBEDDED` | | `true`: use the built-in node (sign in from the web UI) |
 | `TP_TS_HOSTNAME` | `tailnet-proxy` | the built-in node's machine name |
@@ -125,6 +126,8 @@ Things to know:
 - A signed-in address is trusted without a per-request login, so anyone
   sharing that public IP (same NAT, other apps on the PC) can use the proxy
   for your tailnet and routed websites while you're signed in.
+  To rule that out, use the extension's **secure login** (2.4+) in every
+  browser and turn off *Allow sign-in by address* in Settings.
 - Routed websites must resolve to public addresses: a routed name pointing
   at a private, loopback, link-local or this server's own address is refused.
 

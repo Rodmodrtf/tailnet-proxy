@@ -289,3 +289,24 @@ func TestSessionEndpoint(t *testing.T) {
 		t.Fatal("preflight")
 	}
 }
+
+func TestAddressSignInOff(t *testing.T) {
+	s := New(Config{DataDir: t.TempDir(), TrustIP: true, NoAddressSignIn: true})
+	tok, err := s.AddUser("a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/.superui/session", nil)
+	r.RemoteAddr = "203.0.113.4:5555"
+	r.Header.Set("Authorization", "Bearer "+tok)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "address_signin_off") {
+		t.Fatalf("session: %d %s", w.Code, w.Body)
+	}
+	s.signIn("203.0.113.4", "a") // even a leftover session is ignored
+	s.trust("203.0.113.4", "a")
+	if _, ok := s.sessionUser("203.0.113.4"); ok {
+		t.Fatal("address trusted")
+	}
+}

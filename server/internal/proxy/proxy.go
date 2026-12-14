@@ -46,10 +46,13 @@ type Config struct {
 	RoutesFile string       // optional: one domain per line, allowed through the proxy
 	DNS        string       // optional resolver host:port (e.g. 100.100.100.100:53)
 	TrustIP    bool         // remember a browser's address after it logs in (12 h)
-	TSSocket   string       // optional tailscaled socket for the device list
-	MaxConns   int
-	Routes     []string          // routed websites (domains), in addition to RoutesFile
-	Via        map[string]string // routed domain -> WireGuard tunnel name ("" = this server's internet)
+	// NoAddressSignIn: no address is ever trusted (no /.superui/session,
+	// no TrustIP); every connection must carry the login
+	NoAddressSignIn bool
+	TSSocket        string // optional tailscaled socket for the device list
+	MaxConns        int
+	Routes          []string          // routed websites (domains), in addition to RoutesFile
+	Via             map[string]string // routed domain -> WireGuard tunnel name ("" = this server's internet)
 }
 
 // Node is an embedded tailnet node: when active, tailnet traffic and the
@@ -290,6 +293,9 @@ func (s *Server) auth(r *http.Request) (User, bool) {
 }
 
 func (s *Server) sessionUser(ip string) (User, bool) {
+	if s.c().NoAddressSignIn {
+		return User{}, false
+	}
 	s.mu.Lock()
 	ss, ok := s.sessions[ip]
 	if ok && time.Now().After(ss.until) {
@@ -309,7 +315,7 @@ func (s *Server) sessionUser(ip string) (User, bool) {
 }
 
 func (s *Server) trust(ip, user string) {
-	if !s.c().TrustIP {
+	if !s.c().TrustIP || s.c().NoAddressSignIn {
 		return
 	}
 	s.mu.Lock()
@@ -706,6 +712,11 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		return
 	}
+	if path == "/.superui/session" && s.c().NoAddressSignIn {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "address_signin_off"})
+		return
+	}
 	if path == "/.superui/session" {
 		// the extension (2.2+) signs this browser's address in with its
 		// token, so proxied requests need no per-request login
@@ -731,7 +742,7 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 		}
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"domains": doms, "tunnels": tun, "port": s.c().PublicPort, "suffix": s.Suffix(),
-		"routes": map[bool]string{true: "all", false: "none"}[u.Routes]})
+		"routes": map[bool]string{true: "all", false: "none"}[u.Routes], "address_signin": !s.c().NoAddressSignIn})
 }
 
 // Status is a snapshot for the admin page.
