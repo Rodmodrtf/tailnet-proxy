@@ -43,10 +43,29 @@ Chrome ──TLS──▶ your proxy (home, port 443) ──▶ tailnet devices 
 
 ## Self-host with Docker
 
-You need: a machine at home with Docker, a domain name pointing at your home
-IP, and TCP 443 forwarded from your router to that machine.
+You need:
 
-1. `docker compose up -d` (optionally with `TP_TS_AUTHKEY=…` in `.env`, see
+- **a machine with Docker** (amd64 or arm64, e.g. a Raspberry Pi) — either
+  at home, or a small **VPS** (handy when your home line is behind CGNAT,
+  as many mobile/LTE connections are, and can't accept incoming
+  connections; the proxy then reaches home over your tailnet);
+- **a domain name** with an A record pointing at that machine's public IP
+  (your home IP, or the VPS's);
+- **TCP 443 reachable** from the internet: forwarded on your home router, or
+  open in the VPS firewall. Let's Encrypt issues the certificate over it.
+
+```sh
+mkdir tailnet-proxy && cd tailnet-proxy
+curl -fsSLO https://raw.githubusercontent.com/Rodmodrtf/tailnet-proxy/main/docker-compose.yml
+docker compose up -d
+docker logs tailnet-proxy        # shows the one-time setup code
+```
+
+Update later with `docker compose pull && docker compose up -d`.
+Images: `ghcr.io/rodmodrtf/tailnet-proxy:latest` or a version tag such as
+`:v2.4.0` (public, no login needed).
+
+1. Start it as above (optionally with `TP_TS_AUTHKEY=…` in `.env`, see
    `.env.example`).
 2. Open the **admin web UI** at `http://<this machine>:8080` on your LAN (or
    `http://tailnet-proxy:8080` from a tailnet device once it has joined). It

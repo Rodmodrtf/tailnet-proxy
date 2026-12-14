@@ -3,13 +3,15 @@
 #   1. optional: put a Tailscale auth key in .env (TP_TS_AUTHKEY=…) — or
 #      sign in with a link from the admin web UI instead
 #   2. docker compose up -d
-#   3. open the admin web UI — http://<this machine>:8080 on your LAN, or
+#   3. docker logs tailnet-proxy   → the one-time setup code
+#   4. open the admin web UI — http://<this machine>:8080 on your LAN, or
 #      http://tailnet-proxy:8080 from a tailnet device once it has joined —
-#      and follow the setup guide.
+#      enter the setup code, choose a password and follow the setup guide.
+# Update: docker compose pull && docker compose up -d
 services:
   tailnet-proxy:
     image: ghcr.io/rodmodrtf/tailnet-proxy:latest
-    build: .
+    container_name: tailnet-proxy
     hostname: tailnet-proxy
     environment:
       TP_TS_AUTHKEY: ${TP_TS_AUTHKEY:-}  # optional: join the tailnet on first start
