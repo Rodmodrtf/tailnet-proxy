@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -405,5 +406,21 @@ func TestPersonalSites(t *testing.T) {
 	}
 	if len(s.Users()[0].Sites) != 0 {
 		t.Fatal("still there")
+	}
+}
+
+func TestSetupCodeAsPassword(t *testing.T) {
+	s := New(Config{Hostname: "proxy.example.com", PublicPort: 443, DataDir: t.TempDir()})
+	tok, _ := s.AddUser("a", true)
+	code := s.SetupCode("a", tok)
+	for _, pw := range []string{tok, code, "  " + code + " "} {
+		r := httptest.NewRequest("CONNECT", "100.64.0.9:22", nil)
+		r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("anything:"+pw)))
+		if u, ok := s.auth(r); !ok || u.Name != "a" {
+			t.Fatalf("password %q not accepted", pw)
+		}
+	}
+	if passwordToken("tailnet-proxy:not-base64!") == "" {
+		t.Fatal("garbage became empty")
 	}
 }

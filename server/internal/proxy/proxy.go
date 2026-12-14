@@ -267,6 +267,29 @@ func (s *Server) SetupCode(name, token string) string {
 	return "tailnet-proxy:" + base64.RawURLEncoding.EncodeToString(b)
 }
 
+// passwordToken: the token from a password typed into the browser's own
+// login box — the token itself, or (easier to find) the whole setup code.
+func passwordToken(p string) string {
+	p = strings.TrimSpace(p)
+	for _, pre := range []string{"tailnet-proxy:", "superui-proxy:"} {
+		if !strings.HasPrefix(p, pre) {
+			continue
+		}
+		raw := strings.TrimRight(strings.TrimPrefix(p, pre), "=")
+		b, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil {
+			b, err = base64.RawStdEncoding.DecodeString(raw)
+		}
+		var c struct {
+			T string `json:"t"`
+		}
+		if err == nil && json.Unmarshal(b, &c) == nil && c.T != "" {
+			return c.T
+		}
+	}
+	return p
+}
+
 func (s *Server) auth(r *http.Request) (User, bool) {
 	tok := ""
 	if h := r.Header.Get("Proxy-Authorization"); strings.HasPrefix(h, "Basic ") {
@@ -275,6 +298,7 @@ func (s *Server) auth(r *http.Request) (User, bool) {
 			return User{}, false
 		}
 		_, tok, _ = strings.Cut(string(b), ":")
+		tok = passwordToken(tok)
 	} else if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		tok = strings.TrimPrefix(h, "Bearer ")
 	} else {
