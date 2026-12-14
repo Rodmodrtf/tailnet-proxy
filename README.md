@@ -54,7 +54,9 @@ IP, and TCP 443 forwarded from your router to that machine.
    *Sign in to Tailscale* (or paste an auth key) to add the container to
    your tailnet.
 3. The **setup guide** walks you through:
-   1. an admin password,
+   1. an admin password — first enter the one-time **setup code** printed in
+      the container's log (`docker logs tailnet-proxy`), so nobody else on
+      your network can claim the server first,
    2. the public hostname and port,
    3. a check of DNS, the port forward and the certificate (Let's Encrypt,
       automatic),
@@ -62,9 +64,12 @@ IP, and TCP 443 forwarded from your router to that machine.
       (Settings → paste → Save).
 
 The web UI also has an overview (Tailscale, certificate, connections, blocked
-addresses), **logins** (add, remove, allow routed websites per login),
+addresses, update notice), **activity** (open connections with their route
+and traffic, remembered browser addresses you can end, blocked addresses you
+can unblock, recent events), **logins** (add, rename, new setup code,
+remove, allow routed websites per login),
 **routes** (websites sent through this server, each via its internet or a
-tunnel), **Tailscale** (node status, sign-in, log out), **tunnels**
+tunnel), **Tailscale** (node status, sign-in, log out, device list), **tunnels**
 (WireGuard: add, replace, on/off, handshake and traffic) and **settings**.
 
 Subnet routes advertised on your tailnet are accepted by the built-in node;
@@ -103,7 +108,9 @@ Always from the environment: `TP_LISTEN` (`:8443`), `TP_ADMIN_LISTEN`
 (`:8080`, `off` disables), `TP_DATA` (`/data`), `TP_TS_SOCKET` (tailscaled
 socket, when not using the built-in node), `TP_TS_ADMIN` (`8080`: the
 admin UI's port on the tailnet, `off` disables), `TP_ROUTES_FILE` (extra
-routed domains).
+routed domains), `TP_ADMIN_HOSTS` (extra names the admin UI may be opened
+by, comma-separated — IP addresses, single-label, `.local`/`.lan` and
+tailnet names always work; others are refused to stop DNS rebinding).
 
 ## Protocol
 

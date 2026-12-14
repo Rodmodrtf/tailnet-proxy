@@ -13,10 +13,8 @@ package proxy
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -105,6 +103,9 @@ type Server struct {
 	tunnel   func(name string) (Dialer, bool)
 	names    atomic.Pointer[nameCache]
 	own      ownAddrs
+	conns    map[uint64]*Conn
+	connID   uint64
+	events   []Event
 }
 
 // SetNetwork plugs in the embedded node and the tunnels (call before serving).
@@ -165,8 +166,9 @@ const (
 
 // New creates a server.
 func New(cfg Config) *Server {
-	s := &Server{fails: map[string][]time.Time{}, sessions: map[string]session{}, started: time.Now()}
+	s := &Server{fails: map[string][]time.Time{}, sessions: map[string]session{}, conns: map[uint64]*Conn{}, started: time.Now()}
 	s.SetConfig(cfg)
+	go s.sweep(context.Background())
 	s.fwd = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.Header.Del("Proxy-Authorization")
@@ -225,13 +227,12 @@ func (s *Server) AddUser(name string, routes bool) (string, error) {
 			return "", fmt.Errorf("%q already exists", name)
 		}
 	}
-	b := make([]byte, 20)
-	if _, err := rand.Read(b); err != nil {
+	tok, hash, err := newToken()
+	if err != nil {
 		return "", err
 	}
-	tok := "tp_" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
-	h := sha256.Sum256([]byte(tok))
-	l = append(l, User{Name: name, Hash: hex.EncodeToString(h[:]), Routes: routes, Created: time.Now().Unix()})
+	l = append(l, User{Name: name, Hash: hash, Routes: routes, Created: time.Now().Unix()})
+	s.logLocked("login_added", "", name, "")
 	return tok, s.saveUsers(l)
 }
 
@@ -247,6 +248,7 @@ func (s *Server) RemoveUser(name string) error {
 					delete(s.sessions, ip)
 				}
 			}
+			s.logLocked("login_removed", "", name, "")
 			return s.saveUsers(append(l[:i], l[i+1:]...))
 		}
 	}
@@ -327,6 +329,9 @@ func (s *Server) trust(ip, user string) {
 // whether or not TrustIP is on).
 func (s *Server) signIn(ip, user string) {
 	s.mu.Lock()
+	if ss, ok := s.sessions[ip]; !ok || ss.user != user || time.Now().After(ss.until) {
+		s.logLocked("signin", ip, user, "")
+	}
 	s.sessions[ip] = session{user, time.Now().Add(signInTTL)}
 	s.mu.Unlock()
 }
@@ -337,6 +342,7 @@ func (s *Server) signOut(ip, user string) {
 	s.mu.Lock()
 	if ss, ok := s.sessions[ip]; ok && ss.user == user {
 		delete(s.sessions, ip)
+		s.logLocked("signout", ip, user, "")
 	}
 	s.mu.Unlock()
 }
@@ -365,6 +371,7 @@ func (s *Server) fail(ip string) {
 	n := len(s.fails[ip])
 	s.mu.Unlock()
 	if n == failLimit {
+		s.Log("blocked", ip, "", "too many wrong logins")
 		log.Printf("too many wrong logins from %s — blocked for %s", ip, failWindow)
 	}
 }
@@ -628,6 +635,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.track(-1)
+	target := r.Host
+	if r.Method != http.MethodConnect {
+		target = r.URL.Host
+	}
+	cn := s.openConn(u, ip, target)
+	defer s.closeConn(cn)
 	if r.Method != http.MethodConnect {
 		r.Header.Del("Proxy-Authorization")
 		s.fwd.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
@@ -654,16 +667,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		if n := buf.Reader.Buffered(); n > 0 {
 			b, _ := buf.Reader.Peek(n)
-			_, _ = up.Write(b)
+			_, _ = counter{up, cn.out}.Write(b)
 		}
-		_, _ = io.Copy(up, cl)
+		_, _ = io.Copy(counter{up, cn.out}, cl)
 		if c, ok := up.(*net.TCPConn); ok {
 			_ = c.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(cl, up)
+		_, _ = io.Copy(counter{cl, cn.in}, up)
 		done <- struct{}{}
 	}()
 	<-done

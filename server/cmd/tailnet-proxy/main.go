@@ -253,7 +253,8 @@ func serve(cfg, base proxy.Config, store *settings.Store) {
 		go func() { log.Println(http.ListenAndServe(hp, cs.acme.HTTPHandler(nil))) }()
 	}
 	al := env("TP_ADMIN_LISTEN", ":8080")
-	a := &admin.Admin{Store: store, Proxy: s, Base: base, Cert: cs.status, Version: Version, Tunnels: wgtun.NewManager()}
+	a := &admin.Admin{Store: store, Proxy: s, Base: base, Cert: cs.status, Version: Version, Tunnels: wgtun.NewManager(),
+		ExtraHosts: strings.Split(env("TP_ADMIN_HOSTS", ""), ",")}
 	ah := a.Handler()
 	if p := env("TP_TS_ADMIN", "8080"); p != "off" && al != "off" {
 		a.TSAdmin = p

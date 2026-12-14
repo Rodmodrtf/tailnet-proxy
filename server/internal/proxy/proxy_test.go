@@ -310,3 +310,44 @@ func TestAddressSignInOff(t *testing.T) {
 		t.Fatal("address trusted")
 	}
 }
+
+func TestActivity(t *testing.T) {
+	s := New(Config{DataDir: t.TempDir(), Routes: []string{"bbc.co.uk"}, Via: map[string]string{"bbc.co.uk": "uk"}})
+	if _, err := s.AddUser("a", true); err != nil {
+		t.Fatal(err)
+	}
+	u := s.Users()[0]
+	c := s.openConn(u, "203.0.113.4", "www.bbc.co.uk:443")
+	c.out.Add(10)
+	s.signIn("203.0.113.4", "a")
+	for i := 0; i < failLimit; i++ {
+		s.fail("198.51.100.7")
+	}
+	a := s.Activity()
+	if len(a.Conns) != 1 || a.Conns[0].Via != "tunnel uk" || a.Conns[0].Out != 10 {
+		t.Fatalf("conns %+v", a.Conns)
+	}
+	if len(a.Sessions) != 1 || len(a.Blocked) != 1 || a.Blocked[0].IP != "198.51.100.7" {
+		t.Fatalf("sessions %+v blocked %+v", a.Sessions, a.Blocked)
+	}
+	kinds := []string{}
+	for _, e := range a.Events {
+		kinds = append(kinds, e.Kind)
+	}
+	if strings.Join(kinds, ",") != "blocked,signin,login_added" {
+		t.Fatalf("events %v", kinds)
+	}
+	s.closeConn(c)
+	s.EndSession("203.0.113.4")
+	s.UnblockIP("198.51.100.7")
+	if a := s.Activity(); len(a.Conns)+len(a.Sessions)+len(a.Blocked) != 0 {
+		t.Fatalf("after cleanup %+v", a)
+	}
+	if err := s.RenameUser("a", "b"); err != nil || s.Users()[0].Name != "b" {
+		t.Fatal("rename", err)
+	}
+	old := s.Users()[0].Hash
+	if tok, err := s.ReissueUser("b"); err != nil || tok == "" || s.Users()[0].Hash == old {
+		t.Fatal("reissue", err)
+	}
+}

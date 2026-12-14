@@ -7,12 +7,14 @@ package admin
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -48,11 +50,16 @@ type Admin struct {
 	Node    *tsnode.Node   // embedded Tailscale node
 	Tunnels *wgtun.Manager // WireGuard tunnels
 	TSAdmin string         // port to serve this UI on the tailnet ("" = no)
-	exitErr string
+	// ExtraHosts: more names this page may be opened by (TP_ADMIN_HOSTS),
+	// besides IP addresses, single-label and local/tailnet names
+	ExtraHosts []string
+	exitErr    string
 
-	mu       sync.Mutex
-	sessions map[string]time.Time
-	fails    []time.Time
+	mu        sync.Mutex
+	sessions  map[string]time.Time
+	fails     map[string][]time.Time // per source address
+	setupCode string                 // first run: printed to the log, needed to claim the server
+	upd       updateInfo
 }
 
 const cookieName = "tp_admin"
@@ -67,6 +74,13 @@ func privateSource(r *http.Request) bool {
 // Handler returns the UI + API.
 func (a *Admin) Handler() http.Handler {
 	a.sessions = map[string]time.Time{}
+	a.fails = map[string][]time.Time{}
+	if a.Store.Get().AdminHash == "" {
+		b := make([]byte, 5)
+		_, _ = rand.Read(b)
+		a.setupCode = strings.ToUpper(hex.EncodeToString(b))
+		log.Printf("admin page first-run setup code: %s (enter it with the new admin password)", a.setupCode)
+	}
 	mux := http.NewServeMux()
 	ui, _ := fs.Sub(uiFS, "ui")
 	mux.Handle("/", http.FileServer(http.FS(ui)))
@@ -93,9 +107,19 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tunnels", a.auth(a.tunSet))
 	mux.HandleFunc("POST /api/tunnels/delete", a.auth(a.tunDel))
 	mux.HandleFunc("POST /api/tunnels/toggle", a.auth(a.tunToggle))
+	mux.HandleFunc("GET /api/activity", a.auth(a.activity))
+	mux.HandleFunc("POST /api/sessions/end", a.auth(a.sessionEnd))
+	mux.HandleFunc("POST /api/users/reissue", a.auth(a.userReissue))
+	mux.HandleFunc("POST /api/users/rename", a.auth(a.userRename))
+	mux.HandleFunc("GET /api/devices", a.auth(a.devices))
+	mux.HandleFunc("GET /api/update", a.auth(a.update))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !privateSource(r) {
 			http.Error(w, "not available", http.StatusForbidden)
+			return
+		}
+		if !a.allowedHost(r.Host) {
+			http.Error(w, "Open this page by the server's IP address or tailnet name (or add this name to TP_ADMIN_HOSTS).", http.StatusForbidden)
 			return
 		}
 		h := w.Header()
@@ -171,29 +195,82 @@ func (a *Admin) auth(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (a *Admin) rateLimited() bool {
+// allowedHost: the Host header must be an IP address, a single-label,
+// local or tailnet name, or one listed in ExtraHosts. A web page that
+// re-points its own domain at this server (DNS rebinding) is refused.
+func (a *Admin) allowedHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if host == "" || net.ParseIP(host) != nil || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, sfx := range []string{".ts.net", ".local", ".lan", ".home.arpa", ".internal", ".localhost", ".home"} {
+		if strings.HasSuffix(host, sfx) {
+			return true
+		}
+	}
+	if sfx := a.Proxy.Suffix(); sfx != "" && strings.HasSuffix(host, "."+strings.ToLower(sfx)) {
+		return true
+	}
+	for _, x := range a.ExtraHosts {
+		if x = strings.ToLower(strings.TrimSpace(x)); x != "" && host == x {
+			return true
+		}
+	}
+	return false
+}
+
+func srcIP(r *http.Request) string {
+	h, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return h
+}
+
+// rateLimited: 10 wrong passwords per address in 10 minutes (one address
+// can't lock the others out).
+func (a *Admin) rateLimited(ip string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	cut := time.Now().Add(-10 * time.Minute)
-	k := a.fails[:0]
-	for _, t := range a.fails {
-		if t.After(cut) {
-			k = append(k, t)
+	for k, ts := range a.fails {
+		keep := ts[:0]
+		for _, t := range ts {
+			if t.After(cut) {
+				keep = append(keep, t)
+			}
+		}
+		if len(keep) == 0 {
+			delete(a.fails, k)
+		} else {
+			a.fails[k] = keep
 		}
 	}
-	a.fails = k
-	return len(a.fails) >= 10
+	return len(a.fails[ip]) >= 10
 }
 
 func (a *Admin) state(w http.ResponseWriter, r *http.Request) {
 	s := a.Store.Get()
-	writeJSON(w, 200, map[string]any{"has_admin": s.AdminHash != "", "logged_in": a.loggedIn(r), "guide_done": s.GuideDone, "version": a.Version})
+	writeJSON(w, 200, map[string]any{"has_admin": s.AdminHash != "", "logged_in": a.loggedIn(r), "guide_done": s.GuideDone, "version": a.Version,
+		"needs_code": s.AdminHash == "" && a.setupCode != ""})
 }
 
 func (a *Admin) setup(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Password string }
+	var req struct{ Password, Code string }
 	if readJSON(r, &req) != nil || len(req.Password) < 10 {
 		fail(w, 400, "choose a password of at least 10 characters")
+		return
+	}
+	if a.rateLimited(srcIP(r)) {
+		fail(w, 429, "too many attempts — wait 10 minutes")
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.Code))
+	if a.setupCode == "" || subtle.ConstantTimeCompare([]byte(code), []byte(a.setupCode)) != 1 {
+		a.mu.Lock()
+		a.fails[srcIP(r)] = append(a.fails[srcIP(r)], time.Now())
+		a.mu.Unlock()
+		fail(w, 401, "wrong setup code — it's in the container's log (docker logs tailnet-proxy)")
 		return
 	}
 	h, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -220,7 +297,7 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
-	if a.rateLimited() {
+	if a.rateLimited(srcIP(r)) {
 		fail(w, 429, "too many attempts — wait 10 minutes")
 		return
 	}
@@ -228,7 +305,7 @@ func (a *Admin) login(w http.ResponseWriter, r *http.Request) {
 	_ = readJSON(r, &req)
 	if bcrypt.CompareHashAndPassword([]byte(a.Store.Get().AdminHash), []byte(req.Password)) != nil {
 		a.mu.Lock()
-		a.fails = append(a.fails, time.Now())
+		a.fails[srcIP(r)] = append(a.fails[srcIP(r)], time.Now())
 		a.mu.Unlock()
 		time.Sleep(500 * time.Millisecond)
 		fail(w, 401, "wrong password")
@@ -263,6 +340,18 @@ func (a *Admin) password(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	// every other signed-in browser has to sign in again
+	keep := ""
+	if c, err := r.Cookie(cookieName); err == nil {
+		keep = c.Value
+	}
+	a.mu.Lock()
+	for k := range a.sessions {
+		if k != keep {
+			delete(a.sessions, k)
+		}
+	}
+	a.mu.Unlock()
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -431,6 +520,13 @@ func (a *Admin) routesSet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Admin) unblock(w http.ResponseWriter, r *http.Request) {
+	var req struct{ IP string }
+	_ = readJSON(r, &req)
+	if req.IP != "" {
+		a.Proxy.UnblockIP(req.IP)
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
 	a.Proxy.Unblock()
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
@@ -683,4 +779,122 @@ func (a *Admin) tunToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	a.apply()
 	a.tunGet(w, r)
+}
+
+// ---------------------------------------------------------------- activity
+
+func (a *Admin) activity(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, a.Proxy.Activity())
+}
+
+func (a *Admin) sessionEnd(w http.ResponseWriter, r *http.Request) {
+	var req struct{ IP string }
+	_ = readJSON(r, &req)
+	a.Proxy.EndSession(req.IP)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (a *Admin) userReissue(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Name string }
+	_ = readJSON(r, &req)
+	if a.Store.Get().Hostname == "" {
+		fail(w, 400, "set the proxy's hostname first (Settings) — the setup code contains it")
+		return
+	}
+	tok, err := a.Proxy.ReissueUser(req.Name)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"code": a.Proxy.SetupCode(req.Name, tok)})
+}
+
+func (a *Admin) userRename(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Old, Name string }
+	_ = readJSON(r, &req)
+	if err := a.Proxy.RenameUser(req.Old, req.Name); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (a *Admin) devices(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	writeJSON(w, 200, map[string]any{"devices": a.Proxy.Devices(ctx)})
+}
+
+// ---------------------------------------------------------------- updates
+
+type updateInfo struct {
+	at     time.Time
+	latest string
+}
+
+// update reports the newest release tag (checked at most every 6 hours).
+func (a *Admin) update(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	u := a.upd
+	a.mu.Unlock()
+	if time.Since(u.at) > 6*time.Hour {
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		u.at = time.Now()
+		if req, err := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/Rodmodrtf/tailnet-proxy/tags?per_page=20", nil); err == nil {
+			req.Header.Set("Accept", "application/vnd.github+json")
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				var tags []struct{ Name string }
+				if resp.StatusCode == 200 && json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&tags) == nil {
+					for _, t := range tags {
+						if newer(t.Name, u.latest) {
+							u.latest = t.Name
+						}
+					}
+				}
+				resp.Body.Close()
+			}
+		}
+		a.mu.Lock()
+		a.upd = u
+		a.mu.Unlock()
+	}
+	writeJSON(w, 200, map[string]any{"current": a.Version, "latest": u.latest, "newer": newer(u.latest, a.Version)})
+}
+
+// newer: is version a (vX.Y.Z) newer than b? A non-version b counts as older.
+func newer(a, b string) bool {
+	pa, oka := semver(a)
+	pb, okb := semver(b)
+	if !oka {
+		return false
+	}
+	if !okb {
+		return b == "" || b != "dev"
+	}
+	for i := range pa {
+		if pa[i] != pb[i] {
+			return pa[i] > pb[i]
+		}
+	}
+	return false
+}
+
+func semver(v string) ([3]int, bool) {
+	var p [3]int
+	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	if len(parts) != 3 {
+		return p, false
+	}
+	for i, x := range parts {
+		n := 0
+		for _, c := range x {
+			if c < '0' || c > '9' {
+				return p, false
+			}
+			n = n*10 + int(c-'0')
+		}
+		p[i] = n
+	}
+	return p, true
 }
