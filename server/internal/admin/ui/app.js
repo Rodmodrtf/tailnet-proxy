@@ -27,9 +27,35 @@ const ago = (t) => { if (!t) return "never"; const s = Math.round(Date.now() / 1
 const date = (t) => new Date(t * 1000).toLocaleDateString();
 const pill = (t, k) => h("span", { class: "pill " + (k || "") }, t);
 async function copy(t) { try { await navigator.clipboard.writeText(t); toast("Copied"); } catch (_) { toast("Select it and copy"); } }
+// act runs an action and shows its error instead of failing silently
+async function act(fn, ok) { try { const r = await fn(); if (ok) toast(ok); return r; } catch (e) { toast(e.message); return undefined; } }
+// dialog: an in-page confirm / prompt. Resolves to false (cancelled), true, or the entered text.
+function dialog({ title, text, input, value, ok = "OK", danger = false }) {
+  return new Promise((done) => {
+    const field = input ? h("input", { value: value || "", placeholder: input }) : null;
+    const close = (v) => { wrap.remove(); document.removeEventListener("keydown", key); done(v); };
+    const key = (e) => { if (e.key === "Escape") close(false); };
+    const wrap = h("div", { class: "modal", onclick: (e) => { if (e.target === wrap) close(false); } },
+      h("form", { class: "card dlg", role: "dialog", "aria-modal": "true", "aria-label": title, onsubmit: (e) => { e.preventDefault(); close(field ? field.value.trim() : true); } },
+        h("h3", {}, title), text ? h("p", { class: "sub" }, text) : null, field,
+        h("div", { class: "row", style: "margin-top:14px;justify-content:flex-end" },
+          h("button", { class: "btn", type: "button", onclick: () => close(false) }, "Cancel"),
+          h("button", { class: "btn " + (danger ? "dangerfill" : "primary"), type: "submit" }, ok))));
+    document.body.append(wrap); document.addEventListener("keydown", key);
+    setTimeout(() => (field || wrap.querySelector("button[type=submit]")).focus(), 30);
+  });
+}
+const dur = (t) => { const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 60 ? s + " s" : s < 3600 ? Math.round(s / 60) + " min" : Math.floor(s / 3600) + " h " + Math.round((s % 3600) / 60) + " min"; };
+const until = (t) => { const s = Math.round(t - Date.now() / 1000); return s <= 0 ? "now" : s < 3600 ? Math.ceil(s / 60) + " min" : Math.round(s / 3600) + " h"; };
+// theme: auto (follows the system), light or dark
+const THEMES = ["auto", "light", "dark"];
+function getTheme() { try { return localStorage.getItem("tp-theme") || "auto"; } catch (_) { return "auto"; } }
+function setTheme(t) { try { localStorage.setItem("tp-theme", t); } catch (_) {} applyTheme(); }
+function applyTheme() { const t = getTheme(); if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t); }
+applyTheme();
 
 // ---------------------------------------------------------------- shell
-const PAGES = [["overview", "Overview"], ["guide", "Setup guide"], ["logins", "Logins"], ["routes", "Routes"], ["tailscale", "Tailscale"], ["tunnels", "Tunnels"], ["settings", "Settings"]];
+const PAGES = [["overview", "Overview"], ["activity", "Activity"], ["logins", "Logins"], ["routes", "Routes"], ["tailscale", "Tailscale"], ["tunnels", "Tunnels"], ["settings", "Settings"], ["guide", "Setup guide"]];
 let STATE = {}, TIMER = 0;
 const bytes = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
 function shell(active) {
@@ -37,8 +63,10 @@ function shell(active) {
   app.replaceChildren(h("div", { class: "shell" },
     h("aside", {},
       h("div", { class: "brand" }, h("div", { class: "logo" }), h("div", {}, h("b", {}, "Tailnet Proxy"), h("small", {}, "server " + (STATE.version || "")))),
-      h("nav", {}, PAGES.map(([id, t]) => h("a", { href: "#" + id, class: id === active ? "on" : "" }, t)),
-        h("div", { class: "foot" }, h("button", { class: "btn sm", onclick: async () => { await api("logout", {}); boot(); } }, "Sign out")))),
+      h("nav", { "aria-label": "Pages" }, PAGES.map(([id, t]) => h("a", { href: "#" + id, class: id === active ? "on" : "", "aria-current": id === active ? "page" : false }, t))),
+      h("div", { class: "foot" },
+        h("button", { class: "btn sm", title: "Colour theme", onclick: (e) => { const t = THEMES[(THEMES.indexOf(getTheme()) + 1) % 3]; setTheme(t); e.target.textContent = "Theme: " + t; } }, "Theme: " + getTheme()),
+        h("button", { class: "btn sm", onclick: () => act(async () => { await api("logout", {}); boot(); }) }, "Sign out"))),
     h("main", { id: "main" }, h("p", { class: "sub" }, "Loading…"))));
   return $("#main");
 }
@@ -53,28 +81,38 @@ function route() {
   const id = (location.hash || "").slice(1) || (STATE.guide_done ? "overview" : "guide");
   clearInterval(TIMER);
   const m = shell(id);
-  ({ overview, guide, logins, routes, tailscale, tunnels, settings }[id] || overview)(m).catch((e) => m.replaceChildren(h("p", { class: "msg bad" }, e.message)));
+  ({ overview, activity, guide, logins, routes, tailscale, tunnels, settings }[id] || overview)(m).catch((e) => m.replaceChildren(h("p", { class: "msg bad" }, e.message)));
 }
 
 // ---------------------------------------------------------------- auth
 function authCard(title, sub, btnText, onSubmit, extra) {
-  const pw = h("input", { type: "password", autocomplete: title.includes("Create") ? "new-password" : "current-password", placeholder: "Admin password" });
-  const msg = h("div", { class: "msg bad" });
+  const pw = h("input", { type: "password", id: "pw", autocomplete: title.includes("Create") ? "new-password" : "current-password", placeholder: "Admin password" });
+  const msg = h("div", { class: "msg bad", role: "alert" });
   const form = h("form", { onsubmit: async (e) => { e.preventDefault(); msg.textContent = ""; try { await onSubmit(pw.value); boot(); } catch (x) { msg.textContent = x.message; } } },
-    h("label", {}, "Password"), pw, extra, h("div", { style: "margin-top:16px" }, h("button", { class: "btn primary", type: "submit" }, btnText)), msg);
+    extra, h("label", { for: "pw" }, "Password"), pw, h("div", { style: "margin-top:16px" }, h("button", { class: "btn primary", type: "submit" }, btnText)), msg);
   $("#app").replaceChildren(h("div", { class: "center" }, h("div", { class: "card auth" },
     h("div", { class: "brand" }, h("div", { class: "logo" }), h("div", {}, h("b", {}, "Tailnet Proxy"), h("small", {}, "server admin"))),
     h("h1", {}, title), h("p", { class: "lead" }, sub), form)));
   setTimeout(() => pw.focus(), 50);
 }
 function setupScreen() {
-  authCard("Create the admin password", "Welcome! This page only answers your LAN and tailnet. Choose a password (10+ characters) for managing this server.", "Create and continue", (p) => api("setup", { password: p }));
+  const code = h("input", { id: "code", autocomplete: "off", placeholder: "e.g. 3FA9C01B7E", style: "text-transform:uppercase" });
+  authCard("Create the admin password", "Welcome! This page only answers your LAN and tailnet. To prove the server is yours, enter the setup code from the container's log (docker logs tailnet-proxy), then choose a password (10+ characters).",
+    "Create and continue", (p) => api("setup", { password: p, code: code.value }),
+    h("div", {}, h("label", { for: "code" }, "Setup code ", h("span", { class: "hint" }, "printed in the log at start-up")), code));
+  setTimeout(() => code.focus(), 60);
 }
 function loginScreen() { authCard("Sign in", "Manage your Tailnet Proxy server.", "Sign in", (p) => api("login", { password: p })); }
 
 // ---------------------------------------------------------------- overview
 async function overview(m) {
-  const s = await api("status");
+  await drawOverview(m);
+  TIMER = setInterval(() => drawOverview(m).catch(() => {}), 10000);
+  api("update").then((u) => { if (u.newer) m.prepend(h("div", { class: "banner" }, "Version " + u.latest + " is out (this server runs " + u.current + "). Update: change the image tag in docker-compose.yml, then docker compose pull && docker compose up -d.")); }).catch(() => {});
+}
+async function drawOverview(m) {
+  const [s, cfg] = await Promise.all([api("status"), api("settings")]);
+  const banner = m.querySelector(".banner");
   const ts = s.tailscale || {}, c = s.cert || {}, px = s.proxy || {};
   const tsPill = !ts.available ? pill("not connected", "warn") : ts.state === "Running" ? pill("connected", "ok") : pill(ts.state || "unknown", "bad");
   const certPill = c.until ? pill("valid until " + date(c.until), c.until * 1000 - Date.now() > 14 * 864e5 ? "ok" : "warn") : pill(c.error || "not issued yet", "warn");
@@ -89,9 +127,44 @@ async function overview(m) {
         h("p", { class: "sub" }, s.tls === "acme" ? "Let's Encrypt, renewed automatically." : "Your own certificate files.")),
       h("div", { class: "card" }, h("h3", {}, "Usage"), h("div", { class: "stat" }, s.logins + " login" + (s.logins === 1 ? "" : "s")),
         h("p", { class: "sub" }, s.routes + " routed website" + (s.routes === 1 ? "" : "s") + (s.suffix ? " · tailnet " + s.suffix : "")))),
+    !cfg.no_address_signin && px.sessions ? h("div", { class: "card warncard" }, h("h3", {}, "Browsers signed in by address"),
+      h("p", { class: "sub" }, px.sessions + " public address" + (px.sessions === 1 ? " is" : "es are") + " trusted without a login per connection — anyone behind " + (px.sessions === 1 ? "it" : "them") + " can use the proxy. Once every browser uses the extension's secure login (2.4+), turn off “Allow sign-in by address” in ", h("a", { href: "#settings" }, "Settings"), ". ", h("a", { href: "#activity" }, "See who"), ".")) : null,
     (px.blocked || []).length ? h("div", { class: "card" }, h("h3", {}, "Blocked addresses"), h("p", { class: "sub" }, "Too many wrong logins: " + px.blocked.join(", ")),
-      h("button", { class: "btn sm", onclick: async () => { await api("unblock", {}); toast("Unblocked"); route(); } }, "Unblock all")) : null);
+      h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => act(async () => { await api("unblock", {}); route(); }, "Unblocked") }, "Unblock all"), h("a", { href: "#activity", class: "sub" }, "Details"))) : null);
+  if (banner) m.prepend(banner);
 }
+
+// ---------------------------------------------------------------- activity
+async function activity(m) {
+  const box = h("div", {});
+  m.replaceChildren(h("h1", {}, "Activity"), h("p", { class: "lead" }, "What's happening right now. Updates every few seconds; nothing here is stored on disk."), box);
+  const draw = async () => {
+    const a = await api("activity");
+    fill(box,
+      h("div", { class: "card" }, h("h3", {}, a.conns.length + " open connection" + (a.conns.length === 1 ? "" : "s")),
+        a.conns.length ? h("div", { class: "tablewrap" }, h("table", {},
+          h("thead", {}, h("tr", {}, ["Login", "From", "To", "Via", "Open for", "↓ / ↑"].map((t) => h("th", {}, t)))),
+          h("tbody", {}, a.conns.map((c) => h("tr", {}, h("td", {}, c.user), h("td", { class: "mono" }, c.ip), h("td", { class: "mono" }, c.target), h("td", {}, c.via), h("td", {}, dur(c.since)), h("td", {}, bytes(c.in) + " / " + bytes(c.out)))))))
+          : h("p", { class: "sub" }, "None right now.")),
+      h("div", { class: "card" }, h("h3", {}, "Remembered browser addresses"),
+        h("p", { class: "sub" }, "Addresses trusted without a login per connection (sign-in by address). Ending one makes that browser sign in again; extensions do it by themselves within a minute unless their login was removed."),
+        h("div", { class: "list" }, a.sessions.length ? a.sessions.map((x) => h("div", { class: "item" },
+          h("div", { class: "grow" }, h("b", { class: "mono" }, x.ip), h("div", { class: "sub" }, x.user + " · expires in " + until(x.until))),
+          h("button", { class: "btn sm", onclick: () => act(async () => { await api("sessions/end", { ip: x.ip }); await draw(); }, "Ended") }, "End"))) : [h("p", { class: "sub" }, "None.")])),
+      h("div", { class: "card" }, h("h3", {}, "Blocked addresses"),
+        h("div", { class: "list" }, a.blocked.length ? a.blocked.map((x) => h("div", { class: "item" },
+          h("div", { class: "grow" }, h("b", { class: "mono" }, x.ip), h("div", { class: "sub" }, "too many wrong logins · lifts in " + until(x.until))),
+          h("button", { class: "btn sm", onclick: () => act(async () => { await api("unblock", { ip: x.ip }); await draw(); }, "Unblocked") }, "Unblock"))) : [h("p", { class: "sub" }, "None.")])),
+      h("div", { class: "card" }, h("h3", {}, "Recent events"),
+        h("div", { class: "list" }, a.events.length ? a.events.slice(0, 60).map((e) => h("div", { class: "item ev" },
+          h("span", { class: "sub", style: "min-width:84px" }, new Date(e.at * 1000).toLocaleTimeString()),
+          pill(EVENT[e.kind] || e.kind, /blocked|removed/.test(e.kind) ? "bad" : /signin|added/.test(e.kind) ? "ok" : ""),
+          h("span", { class: "grow sub" }, [e.user, e.ip, e.detail].filter(Boolean).join(" · ")))) : [h("p", { class: "sub" }, "Nothing since the server started.")])));
+  };
+  await draw();
+  TIMER = setInterval(() => draw().catch(() => {}), 3000);
+}
+const EVENT = { signin: "signed in", signout: "signed out", blocked: "blocked", session_ended: "session ended", login_added: "login added", login_removed: "login removed", login_reissued: "new code", login_renamed: "renamed" };
 
 // ---------------------------------------------------------------- guide
 async function guide(m) {
@@ -136,7 +209,7 @@ async function guide(m) {
           h("li", {}, "Install the ", h("a", { href: "https://chromewebstore.google.com/detail/tailnet-proxy/gphomjcnhgpdohodmebeghaofaanefan", target: "_blank", rel: "noopener" }, "Tailnet Proxy extension"), " from the Chrome Web Store."),
           h("li", {}, "Click it → Settings → paste the setup code → Save."),
           h("li", {}, "Open a tailnet device, e.g. ", h("span", { class: "mono" }, "http://homeserver"), ". The pill at the top shows the round trip to this server.")),
-        h("button", { class: "btn", onclick: async () => { await api("guide-done", {}); STATE.guide_done = true; location.hash = "#overview"; } }, "Finish — go to the overview"))));
+        h("button", { class: "btn", onclick: () => act(async () => { await api("guide-done", {}); STATE.guide_done = true; location.hash = "#overview"; }) }, "Finish — go to the overview"))));
 }
 function codeBlock(code) {
   return h("div", {}, h("div", { class: "codebox" }, code),
@@ -162,10 +235,24 @@ async function logins(m) {
     const { users } = await api("users");
     $("#ulist").replaceChildren(...(users.length ? users.map((u) => h("div", { class: "item" },
       h("div", { class: "grow" }, h("b", {}, u.name), h("div", { class: "sub" }, "added " + ago(u.created) + " · " + (u.last_used ? "last used " + ago(u.last_used) + " from " + u.last_ip : "not used yet"))),
-      h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: u.routes, onchange: async (e) => { await api("users/routes", { name: u.name, routes: e.target.checked }); toast("Saved"); } }), h("span", { class: "sub" }, "routes")),
-      h("button", { class: "btn sm danger", onclick: async () => { if (confirm("Remove " + u.name + "? That browser loses access straight away.")) { await api("users/delete", { name: u.name }); refresh(); } } }, "Remove"))) : [h("p", { class: "sub" }, "No logins yet.")]));
+      h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: u.routes, onchange: async (e) => {
+        const ok = await act(() => api("users/routes", { name: u.name, routes: e.target.checked }), "Saved");
+        if (!ok) e.target.checked = !e.target.checked;
+      } }), h("span", { class: "sub" }, "routes")),
+      h("button", { class: "btn sm", onclick: async () => {
+        const nn = await dialog({ title: "Rename " + u.name, input: "New name", value: u.name, ok: "Rename" });
+        if (nn && nn !== u.name) await act(async () => { await api("users/rename", { old: u.name, name: nn }); await refresh(); }, "Renamed");
+      } }, "Rename"),
+      h("button", { class: "btn sm", onclick: async () => {
+        if (!(await dialog({ title: "New setup code for " + u.name + "?", text: "The current code and token stop working at once; paste the new code into that browser's extension.", ok: "Make a new code" }))) return;
+        const r = await act(() => api("users/reissue", { name: u.name }));
+        if (r) { out.replaceChildren(codeBlock(r.code)); out.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      } }, "New code"),
+      h("button", { class: "btn sm danger", onclick: async () => {
+        if (await dialog({ title: "Remove " + u.name + "?", text: "That browser loses access straight away.", ok: "Remove", danger: true })) await act(async () => { await api("users/delete", { name: u.name }); await refresh(); }, "Removed");
+      } }, "Remove"))) : [h("p", { class: "sub" }, "No logins yet.")]));
   };
-  refresh();
+  await refresh();
 }
 
 // ---------------------------------------------------------------- routes
@@ -237,7 +324,7 @@ async function tailscale(m) {
         ok && t.exit_node ? h("p", { class: "sub" }, "Exit node for routed websites: ", h("b", {}, t.exit_node), t.exit_error ? h("span", { class: "msg bad" }, " — " + t.exit_error) : " (only those websites use it).") : null,
         ok ? h("p", { class: "sub" }, "Subnet routes from your tailnet are accepted; to reach those networks add them under Settings → Extra networks. In the Tailscale admin console you can turn off key expiry for this machine.") : null,
         h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn sm danger", onclick: async () => {
-          if (!confirm("Log this server out of the tailnet? It forgets its identity; you'll need to sign in again.")) return;
+          if (!(await dialog({ title: "Log out of the tailnet?", text: "This server forgets its identity; you'll need to sign in again.", ok: "Log out", danger: true }))) return;
           try { t = await api("tailscale/logout", {}); drawStatus(); toast("Logged out"); } catch (e) { toast(e.message); }
         } }, "Log out / switch tailnet")));
     } else if (st.available) {
@@ -248,10 +335,27 @@ async function tailscale(m) {
     }
   };
   drawStatus();
-  TIMER = setInterval(async () => { if (!t.embedded) return; try { t = Object.assign(t, await api("tailscale")); drawStatus(); } catch (_) {} }, 4000);
+  const devBox = h("div", {}, h("p", { class: "sub" }, "Loading…"));
+  const devQ = h("input", { placeholder: "Search devices", "aria-label": "Search devices" });
+  let devs = [];
+  const drawDevs = () => {
+    const q = devQ.value.trim().toLowerCase();
+    const l = devs.filter((d) => !q || (d.name + " " + d.dns + " " + d.ip + " " + d.os).toLowerCase().includes(q)).sort((a, b) => b.online - a.online || a.name.localeCompare(b.name));
+    fill(devBox, l.length ? h("div", { class: "list" }, l.map((d) => h("div", { class: "item" },
+      h("span", { class: "dot " + (d.online ? "on" : "") , title: d.online ? "online" : "offline" }),
+      h("div", { class: "grow" }, h("b", {}, d.name), h("div", { class: "sub mono" }, [d.dns, d.ip].filter(Boolean).join(" · "))),
+      h("span", { class: "sub" }, d.os || ""),
+      h("button", { class: "btn sm", onclick: () => copy(d.dns || d.ip) }, "Copy")))) : h("p", { class: "sub" }, devs.length ? "No match." : "No devices (not on a tailnet yet?)."));
+  };
+  devQ.oninput = drawDevs;
+  const loadDevs = () => api("devices").then((r) => { devs = r.devices || []; drawDevs(); }).catch((e) => fill(devBox, h("p", { class: "msg bad" }, e.message)));
+  loadDevs();
+  let n = 0;
+  TIMER = setInterval(async () => { if (++n % 5 === 0) loadDevs(); if (!t.embedded) return; try { t = Object.assign(t, await api("tailscale")); drawStatus(); } catch (_) {} }, 4000);
   m.replaceChildren(
     h("h1", {}, "Tailscale"), h("p", { class: "lead" }, "How this server reaches your tailnet. The built-in node needs no tailscaled, no extra container and no special permissions — it shows up as its own machine in your tailnet."),
     h("div", { class: "card" }, h("h3", {}, "Status"), statusBox),
+    h("div", { class: "card" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", { style: "margin:0" }, "Devices"), h("div", { style: "width:min(260px,100%)" }, devQ)), h("div", { style: "margin-top:10px" }, devBox)),
     h("div", { class: "card" }, h("h3", {}, "Connection"),
       h("label", {}, "Mode"), mode,
       h("div", { id: "embf" },
@@ -282,15 +386,18 @@ async function tunnels(m) {
         x.error ? h("div", { class: "msg bad", style: "margin-top:2px" }, x.error) : null,
         t.enabled && x.up ? h("div", { class: "sub" }, "last handshake " + ago(x.last_handshake) + " · ↓ " + bytes(x.rx) + " ↑ " + bytes(x.tx)) : null,
         h("div", { class: "sub" }, (t.domains || []).length ? "Used by " + t.domains.join(", ") : "No websites use it yet — pick it on the Routes page.")),
-      h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: t.enabled, onchange: async (e) => { draw((await api("tunnels/toggle", { name: t.name, enabled: e.target.checked })).tunnels); } }), h("span", { class: "sub" }, "on")),
+      h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: t.enabled, onchange: async (e) => {
+        const r = await act(() => api("tunnels/toggle", { name: t.name, enabled: e.target.checked }));
+        if (r) draw(r.tunnels); else e.target.checked = !e.target.checked;
+      } }), h("span", { class: "sub" }, "on")),
       h("button", { class: "btn sm", onclick: async () => {
-        const nn = prompt("New name for " + t.name, t.name); if (!nn || nn === t.name) return;
-        try { draw((await api("tunnels", { old: t.name, name: nn })).tunnels); } catch (e) { toast(e.message); }
+        const nn = await dialog({ title: "Rename tunnel " + t.name, input: "New name", value: t.name, ok: "Rename" }); if (!nn || nn === t.name) return;
+        const r = await act(() => api("tunnels", { old: t.name, name: nn })); if (r) draw(r.tunnels);
       } }, "Rename"),
       h("button", { class: "btn sm", onclick: () => { name.value = t.name; name.dataset.old = t.name; conf.value = ""; conf.placeholder = "Paste the new config for " + t.name; name.scrollIntoView({ behavior: "smooth" }); conf.focus(); } }, "Replace config"),
       h("button", { class: "btn sm danger", onclick: async () => {
-        if (!confirm("Delete tunnel " + t.name + "? Websites using it go back to this server's internet.")) return;
-        draw((await api("tunnels/delete", { name: t.name })).tunnels);
+        if (!(await dialog({ title: "Delete tunnel " + t.name + "?", text: "Websites using it go back to this server's internet.", ok: "Delete", danger: true }))) return;
+        const r = await act(() => api("tunnels/delete", { name: t.name })); if (r) draw(r.tunnels);
       } }, "Delete"));
   }) : [h("p", { class: "sub" }, "No tunnels yet.")]));
   const refresh = async () => draw((await api("tunnels")).tunnels || []);
@@ -332,6 +439,7 @@ async function settings(m) {
   const files = h("div", {}, h("div", { class: "two" }, h("div", {}, h("label", {}, "Certificate file"), f.cert_file), h("div", {}, h("label", {}, "Key file"), f.key_file)));
   const syncTLS = () => (files.style.display = f.tls.value === "files" ? "" : "none");
   f.tls.onchange = syncTLS; syncTLS();
+  const saveErr = h("span", { class: "msg bad", role: "alert", style: "margin:0" });
   const oldpw = h("input", { type: "password", autocomplete: "current-password" }), newpw = h("input", { type: "password", autocomplete: "new-password" });
   m.replaceChildren(
     h("h1", {}, "Settings"), h("p", { class: "lead" }, "Changes apply straight away for new connections."),
@@ -348,15 +456,35 @@ async function settings(m) {
       h("label", { class: "check" }, f.addr, h("span", {}, "Allow sign-in by address", h("div", { class: "sub" }, "Extensions 2.2–2.3 (and 2.4 without secure login) sign their browser's public address in, and anyone else behind that address can then use the proxy. Turn this off once every browser uses secure login (extension 2.4+: Settings → Use secure login); then each connection must carry its login."))),
       h("label", { class: "check" }, f.trust_ip, h("span", {}, "Also remember an address after a password-prompt login (12 h)", h("div", { class: "sub" }, "The extension (2.2+) signs its browser's address in by itself, so this only matters for older extensions or manual proxy logins. Either way, others behind the same public IP could use the proxy while you're active — only for your tailnet and routes.")))),
     h("div", { class: "row" }, h("button", { class: "btn primary", onclick: async () => {
+      const bad = validate(f);
+      saveErr.textContent = bad ? bad[1] : "";
+      if (bad) { bad[0].focus(); return; }
       try {
         await api("settings", { hostname: f.hostname.value, public_port: +f.public_port.value, tls: f.tls.value, acme_email: f.acme_email.value, cert_file: f.cert_file.value, key_file: f.key_file.value,
           allow: f.allow.value.split(/[ ,]+/).filter(Boolean), suffix: f.suffix.value, dns: f.dns.value, trust_ip: f.trust_ip.checked, no_address_signin: !f.addr.checked });
         toast("Saved");
-      } catch (e) { toast(e.message); }
-    } }, "Save settings")),
+      } catch (e) { saveErr.textContent = e.message; }
+    } }, "Save settings"), saveErr),
     h("div", { class: "card", style: "margin-top:18px" }, h("h3", {}, "Admin password"),
       h("div", { class: "two" }, h("div", {}, h("label", {}, "Current"), oldpw), h("div", {}, h("label", {}, "New (10+)"), newpw)),
       h("div", { style: "margin-top:10px" }, h("button", { class: "btn", onclick: async () => { try { await api("password", { old: oldpw.value, new: newpw.value }); oldpw.value = newpw.value = ""; toast("Password changed"); } catch (e) { toast(e.message); } } }, "Change password"))));
+}
+
+// validate checks the settings form; returns [field, message] for the first problem.
+const HOST_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+function validate(f) {
+  for (const k of Object.keys(f)) if (f[k].classList) f[k].classList.remove("invalid");
+  const mark = (el, msg) => { el.classList.add("invalid"); el.setAttribute("aria-invalid", "true"); return [el, msg]; };
+  if (f.hostname.value.trim() && !HOST_RE.test(f.hostname.value.trim())) return mark(f.hostname, "The hostname should look like proxy.example.com");
+  const p = +f.public_port.value;
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return mark(f.public_port, "The port must be 1–65535");
+  for (const c of f.allow.value.split(/[ ,]+/).filter(Boolean)) {
+    if (!/^(\d{1,3}(\.\d{1,3}){3}\/\d{1,2}|[0-9a-f:]+\/\d{1,3})$/i.test(c)) return mark(f.allow, c + " isn't a network like 192.168.1.0/24");
+  }
+  const d = f.dns.value.trim();
+  if (d && !/^[0-9a-z.:\[\]-]+$/i.test(d)) return mark(f.dns, "The DNS server should be an address, e.g. 100.100.100.100");
+  if (f.tls.value === "files" && (!f.cert_file.value.trim() || !f.key_file.value.trim())) return mark(f.cert_file.value.trim() ? f.key_file : f.cert_file, "Enter both certificate file paths");
+  return null;
 }
 
 boot().catch((e) => { $("#app").textContent = e.message; });
