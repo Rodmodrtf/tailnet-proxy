@@ -126,6 +126,11 @@ func (a *Admin) Handler() http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
+		// the UI is embedded in the binary: always revalidate, so a browser
+		// never keeps running an older app.js after an update
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("Cache-Control", "no-cache")
+		}
 		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
 		// state-changing calls must carry a custom header: a page on another
 		// site can't add one to a cross-site request
