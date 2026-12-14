@@ -105,7 +105,7 @@ func TestProxyEndToEnd(t *testing.T) {
 	}
 	// CORS preflight for the extension
 	pre, _ := http.NewRequest("OPTIONS", px.URL+"/.superui/session", nil)
-	if rr, err := hc.Do(pre); err != nil || rr.StatusCode != 204 || rr.Header.Get("Access-Control-Allow-Headers") != "Authorization" {
+	if rr, err := hc.Do(pre); err != nil || rr.StatusCode != 204 || !strings.Contains(rr.Header.Get("Access-Control-Allow-Headers"), "Authorization") {
 		t.Fatalf("preflight: %v %v", rr, err)
 	}
 }
@@ -349,5 +349,61 @@ func TestActivity(t *testing.T) {
 	old := s.Users()[0].Hash
 	if tok, err := s.ReissueUser("b"); err != nil || tok == "" || s.Users()[0].Hash == old {
 		t.Fatal("reissue", err)
+	}
+}
+
+func TestPersonalSites(t *testing.T) {
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "via "+r.Host) }))
+	defer web.Close()
+	s := New(Config{DataDir: t.TempDir(), Routes: []string{"bbc.co.uk"}, Tunnels: []string{"uk"}})
+	tun := &fakeDialer{addr: web.Listener.Addr().String()}
+	s.SetNetwork(nil, func(name string) (Dialer, bool) { return tun, name == "uk" })
+	tokA, _ := s.AddUser("a", true)
+	_, _ = s.AddUser("b", true)
+	_, _ = s.AddUser("c", false)
+	call := func(method, path, body, tok string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.RemoteAddr = "203.0.113.4:5555"
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	if w := call("POST", "/.superui/sites", `{"domain":"https://www.iplayer.example/watch","via":"uk"}`, tokA); w.Code != 200 || !strings.Contains(w.Body.String(), `"domain":"iplayer.example"`) {
+		t.Fatalf("add: %d %s", w.Code, w.Body)
+	}
+	if w := call("POST", "/.superui/sites", `{"domain":"x.example","via":"nope"}`, tokA); w.Code != 400 {
+		t.Fatalf("unknown way out accepted: %d", w.Code)
+	}
+	if _, err := s.SetUserSite("c", "x.example", ""); err == nil {
+		t.Fatal("login without routes added a site")
+	}
+	// a's routes list carries it; b's doesn't
+	w := call("GET", "/.superui/routes", "", tokA)
+	if !strings.Contains(w.Body.String(), `"iplayer.example"`) || !strings.Contains(w.Body.String(), `"mine":{"iplayer.example":"uk"}`) || !strings.Contains(w.Body.String(), `"id":"uk"`) {
+		t.Fatalf("routes for a: %s", w.Body)
+	}
+	var ua, ub User
+	for _, u := range s.Users() {
+		if u.Name == "a" {
+			ua = u
+		} else if u.Name == "b" {
+			ub = u
+		}
+	}
+	// only a's connections use it, through the chosen tunnel
+	c, err := s.dial(context.Background(), "www.iplayer.example:80", ua)
+	if err != nil || len(tun.got) != 1 || tun.got[0] != "www.iplayer.example:80" {
+		t.Fatalf("a dial: %v %v", err, tun.got)
+	}
+	c.Close()
+	if _, err := s.dial(context.Background(), "www.iplayer.example:80", ub); err == nil {
+		t.Fatal("b reached a's personal site")
+	}
+	if w := call("DELETE", "/.superui/sites?domain=iplayer.example", "", tokA); w.Code != 200 {
+		t.Fatalf("remove: %d %s", w.Code, w.Body)
+	}
+	if len(s.Users()[0].Sites) != 0 {
+		t.Fatal("still there")
 	}
 }
