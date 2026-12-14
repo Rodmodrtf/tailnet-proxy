@@ -133,7 +133,7 @@ async function guide(m) {
         } }, "Create login")), codeOut),
       step(4, false, "Add it to Chrome",
         h("ol", { class: "sub", style: "padding-left:18px;margin:4px 0" },
-          h("li", {}, "Install the Tailnet Proxy extension."),
+          h("li", {}, "Install the ", h("a", { href: "https://chromewebstore.google.com/detail/tailnet-proxy/gphomjcnhgpdohodmebeghaofaanefan", target: "_blank", rel: "noopener" }, "Tailnet Proxy extension"), " from the Chrome Web Store."),
           h("li", {}, "Click it → Settings → paste the setup code → Save."),
           h("li", {}, "Open a tailnet device, e.g. ", h("span", { class: "mono" }, "http://homeserver"), ". The pill at the top shows the round trip to this server.")),
         h("button", { class: "btn", onclick: async () => { await api("guide-done", {}); STATE.guide_done = true; location.hash = "#overview"; } }, "Finish — go to the overview"))));

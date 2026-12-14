@@ -101,6 +101,7 @@ type Server struct {
 	node     Node
 	tunnel   func(name string) (Dialer, bool)
 	names    atomic.Pointer[nameCache]
+	own      ownAddrs
 }
 
 // SetNetwork plugs in the embedded node and the tunnels (call before serving).
@@ -154,6 +155,9 @@ const (
 	failLimit  = 10
 	failWindow = 15 * time.Minute
 	sessionTTL = 12 * time.Hour
+	// signInTTL: an extension sign-in (renewed by the extension every
+	// minute; ended by it when turned off)
+	signInTTL = 30 * time.Minute
 )
 
 // New creates a server.
@@ -317,7 +321,17 @@ func (s *Server) trust(ip, user string) {
 // whether or not TrustIP is on).
 func (s *Server) signIn(ip, user string) {
 	s.mu.Lock()
-	s.sessions[ip] = session{user, time.Now().Add(sessionTTL)}
+	s.sessions[ip] = session{user, time.Now().Add(signInTTL)}
+	s.mu.Unlock()
+}
+
+// signOut forgets ip's session if it belongs to user (the extension was
+// turned off or forgot its login).
+func (s *Server) signOut(ip, user string) {
+	s.mu.Lock()
+	if ss, ok := s.sessions[ip]; ok && ss.user == user {
+		delete(s.sessions, ip)
+	}
 	s.mu.Unlock()
 }
 
@@ -516,7 +530,11 @@ func (s *Server) dial(ctx context.Context, hostport string, u User) (net.Conn, e
 					return nil, fmt.Errorf("%s: couldn't look it up", h)
 				}
 			}
-			return s.node.Dial(ctx, "tcp", net.JoinHostPort(ips[0].String(), p))
+			ip, err := s.publicDest(ctx, h, ips)
+			if err != nil {
+				return nil, err
+			}
+			return s.node.Dial(ctx, "tcp", net.JoinHostPort(ip.String(), p))
 		} else if via != "" {
 			var t Dialer
 			ok := false
@@ -536,7 +554,11 @@ func (s *Server) dial(ctx context.Context, hostport string, u User) (net.Conn, e
 		if err != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("%s: couldn't look it up", h)
 		}
-		return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), p))
+		ip, err := s.publicDest(ctx, h, ips)
+		if err != nil {
+			return nil, err
+		}
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), p))
 	}
 	ip, err := s.resolve(ctx, h)
 	if err != nil {
@@ -648,7 +670,7 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	if strings.HasPrefix(path, "/.superui/") {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, DELETE")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			w.WriteHeader(http.StatusNoContent)
@@ -660,7 +682,8 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices" && path != "/.superui/session") {
+	signOut := r.Method == http.MethodDelete && path == "/.superui/session"
+	if !signOut && (r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices" && path != "/.superui/session")) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -678,11 +701,16 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if signOut {
+		s.signOut(ip, u.Name)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		return
+	}
 	if path == "/.superui/session" {
 		// the extension (2.2+) signs this browser's address in with its
 		// token, so proxied requests need no per-request login
 		s.signIn(ip, u.Name)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "until": time.Now().Add(sessionTTL).Unix()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "until": time.Now().Add(signInTTL).Unix()})
 		return
 	}
 	if path == "/.superui/devices" {
