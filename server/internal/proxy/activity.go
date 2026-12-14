@@ -78,8 +78,8 @@ func (s *Server) viaLabel(hostport string, u User) string {
 		h = x
 	}
 	h = strings.ToLower(strings.TrimSuffix(h, "."))
-	if dom, ok := routeFor(h, s.Routes()); ok && u.Routes {
-		if v := s.ViaName(dom); strings.HasPrefix(v, ExitPrefix) {
+	if _, v, ok := s.routeOf(h, u); ok {
+		if strings.HasPrefix(v, ExitPrefix) {
 			return "exit node " + strings.TrimPrefix(v, ExitPrefix)
 		} else if v != "" {
 			return "tunnel " + v

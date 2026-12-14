@@ -250,6 +250,12 @@ func Apply(s Settings, base proxy.Config) proxy.Config {
 	c.Hostname, c.PublicPort, c.Suffix, c.DNS, c.TrustIP, c.Routes = s.Hostname, s.PublicPort, s.Suffix, s.DNS, s.TrustIP, s.Routes
 	c.Via = s.Via
 	c.NoAddressSignIn = s.NoAddressSignIn
+	c.Tunnels = nil
+	for _, t := range s.Tunnels {
+		if t.Enabled {
+			c.Tunnels = append(c.Tunnels, t.Name)
+		}
+	}
 	c.Allow = proxy.DefaultAllow()
 	for _, a := range s.Allow {
 		if _, n, err := net.ParseCIDR(a); err == nil {

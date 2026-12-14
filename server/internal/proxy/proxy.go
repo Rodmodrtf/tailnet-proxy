@@ -51,6 +51,7 @@ type Config struct {
 	MaxConns        int
 	Routes          []string          // routed websites (domains), in addition to RoutesFile
 	Via             map[string]string // routed domain -> WireGuard tunnel name ("" = this server's internet)
+	Tunnels         []string          // names of the running tunnels (ways out for personal routes)
 }
 
 // Node is an embedded tailnet node: when active, tailnet traffic and the
@@ -86,6 +87,9 @@ type User struct {
 	Created  int64  `json:"created"`
 	LastUsed int64  `json:"last_used,omitempty"`
 	LastIP   string `json:"last_ip,omitempty"`
+	// Sites: this login's own routed websites (domain -> way out: "" this
+	// server, a tunnel name or exit:<node>), added from the extension
+	Sites map[string]string `json:"sites,omitempty"`
 }
 
 // Server is a running proxy.
@@ -529,8 +533,8 @@ func (s *Server) dial(ctx context.Context, hostport string, u User) (net.Conn, e
 	}
 	h = strings.ToLower(strings.TrimSuffix(h, "."))
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	if dom, ok := routeFor(h, s.Routes()); ok && u.Routes && net.ParseIP(h) == nil {
-		if via := s.ViaName(dom); strings.HasPrefix(via, ExitPrefix) {
+	if _, via, ok := s.routeOf(h, u); ok && net.ParseIP(h) == nil {
+		if strings.HasPrefix(via, ExitPrefix) {
 			// out through a tailnet exit node (e.g. a router at home)
 			if !s.nodeActive() {
 				return nil, fmt.Errorf("exit node %s needs the built-in Tailscale node", strings.TrimPrefix(via, ExitPrefix))
@@ -689,8 +693,8 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	if strings.HasPrefix(path, "/.superui/") {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, DELETE")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 			w.Header().Set("Access-Control-Max-Age", "86400")
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -702,7 +706,8 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 		return
 	}
 	signOut := r.Method == http.MethodDelete && path == "/.superui/session"
-	if !signOut && (r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices" && path != "/.superui/session")) {
+	sites := path == "/.superui/sites" && (r.Method == http.MethodPost || r.Method == http.MethodDelete)
+	if !signOut && !sites && (r.Method != http.MethodGet || (path != "/.superui/routes" && path != "/.superui/devices" && path != "/.superui/session")) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -720,6 +725,10 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if sites {
+		s.sitesEndpoint(w, r, u)
+		return
+	}
 	if signOut {
 		s.signOut(ip, u.Name)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -742,20 +751,27 @@ func (s *Server) selfEndpoint(w http.ResponseWriter, r *http.Request, ip string)
 		return
 	}
 	doms := []string{}
+	tun := map[string]string{}
+	mine := map[string]string{}
+	paths := []Path{}
 	if u.Routes {
 		doms = append(doms, s.Routes()...)
-	}
-	tun := map[string]string{}
-	for _, d := range doms {
-		tun[d] = "this server"
-		if v := s.ViaName(d); strings.HasPrefix(v, ExitPrefix) {
-			tun[d] = strings.TrimPrefix(v, ExitPrefix) + " (exit node)"
-		} else if v != "" {
-			tun[d] = v
+		for _, d := range doms {
+			tun[d] = s.pathLabel(s.ViaName(d))
 		}
+		// the login's own websites (a server route for the same domain wins)
+		mine = s.sitesFor(u)
+		for _, d := range sortedKeys(mine) {
+			if _, ok := tun[d]; !ok {
+				doms = append(doms, d)
+				tun[d] = mine[d]
+			}
+		}
+		paths = s.Paths()
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"domains": doms, "tunnels": tun, "port": s.c().PublicPort, "suffix": s.Suffix(),
-		"routes": map[bool]string{true: "all", false: "none"}[u.Routes], "address_signin": !s.c().NoAddressSignIn})
+		"routes": map[bool]string{true: "all", false: "none"}[u.Routes], "address_signin": !s.c().NoAddressSignIn,
+		"mine": mine, "paths": paths})
 }
 
 // Status is a snapshot for the admin page.

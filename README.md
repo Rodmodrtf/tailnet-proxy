@@ -123,6 +123,12 @@ Shared by the server and superui:
   `this server`)
 - `GET /.superui/devices` (Bearer) → `{devices: [{name, dns, ip, os, online}]}`
 - `GET /.superui/ping` → `204`
+- `POST /.superui/sites` (Bearer) `{domain, via}` adds one of the login's own
+  routed websites (extension 2.5+: *Route this site*); `via` is an `id` from
+  `paths` in the routes reply (`""` this server, a tunnel, `exit:<node>`).
+  `DELETE /.superui/sites?domain=` removes it. Only logins allowed to use
+  routes; other logins never see them. The routes reply also carries
+  `mine` (the login's own sites) and `paths`.
 - `GET /.superui/session` (Bearer) → signs the caller's address in for
   30 min (the extension renews it every minute);
   `DELETE /.superui/session` ends it (extension 2.3+, when turned off or

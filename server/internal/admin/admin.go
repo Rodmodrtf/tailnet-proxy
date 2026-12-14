@@ -111,6 +111,7 @@ func (a *Admin) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sessions/end", a.auth(a.sessionEnd))
 	mux.HandleFunc("POST /api/users/reissue", a.auth(a.userReissue))
 	mux.HandleFunc("POST /api/users/rename", a.auth(a.userRename))
+	mux.HandleFunc("POST /api/users/sites/delete", a.auth(a.userSiteDel))
 	mux.HandleFunc("GET /api/devices", a.auth(a.devices))
 	mux.HandleFunc("GET /api/update", a.auth(a.update))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -838,6 +839,16 @@ func (a *Admin) userRename(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Old, Name string }
 	_ = readJSON(r, &req)
 	if err := a.Proxy.RenameUser(req.Old, req.Name); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (a *Admin) userSiteDel(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Name, Domain string }
+	_ = readJSON(r, &req)
+	if err := a.Proxy.RemoveUserSite(req.Name, req.Domain); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}

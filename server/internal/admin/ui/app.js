@@ -164,7 +164,7 @@ async function activity(m) {
   await draw();
   TIMER = setInterval(() => draw().catch(() => {}), 3000);
 }
-const EVENT = { signin: "signed in", signout: "signed out", blocked: "blocked", session_ended: "session ended", login_added: "login added", login_removed: "login removed", login_reissued: "new code", login_renamed: "renamed" };
+const EVENT = { site_added: "own route added", site_removed: "own route removed", signin: "signed in", signout: "signed out", blocked: "blocked", session_ended: "session ended", login_added: "login added", login_removed: "login removed", login_reissued: "new code", login_renamed: "renamed" };
 
 // ---------------------------------------------------------------- guide
 async function guide(m) {
@@ -237,7 +237,14 @@ async function logins(m) {
   const refresh = async () => {
     const { users } = await api("users");
     $("#ulist").replaceChildren(...(users.length ? users.map((u) => h("div", { class: "item" },
-      h("div", { class: "grow" }, h("b", {}, u.name), h("div", { class: "sub" }, "added " + ago(u.created) + " · " + (u.last_used ? "last used " + ago(u.last_used) + " from " + u.last_ip : "not used yet"))),
+      h("div", { class: "grow" }, h("b", {}, u.name), h("div", { class: "sub" }, "added " + ago(u.created) + " · " + (u.last_used ? "last used " + ago(u.last_used) + " from " + u.last_ip : "not used yet")),
+        Object.keys(u.sites || {}).length ? h("div", { class: "chips", style: "margin-top:6px", title: "Websites this browser routes for itself (added from its extension)" },
+          h("span", { class: "sub" }, "own routes:"),
+          Object.keys(u.sites).sort().map((d) => h("span", { class: "chip" }, d + " · " + (u.sites[d] === "" ? "this server" : u.sites[d].replace(/^exit:/, "exit node ")),
+            h("button", { title: "Remove " + d, "aria-label": "Remove " + d, onclick: async () => {
+              if (await dialog({ title: "Remove " + d + " from " + u.name + "?", text: "That browser stops routing it (within 15 minutes, or at once with Refresh in the extension).", ok: "Remove", danger: true }))
+                await act(async () => { await api("users/sites/delete", { name: u.name, domain: d }); await refresh(); }, "Removed");
+            } }, "✕")))) : null),
       h("label", { class: "check", style: "margin:0" }, h("input", { type: "checkbox", checked: u.routes, onchange: async (e) => {
         const ok = await act(() => api("users/routes", { name: u.name, routes: e.target.checked }), "Saved");
         if (!ok) e.target.checked = !e.target.checked;
