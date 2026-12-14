@@ -562,11 +562,25 @@ func (a *Admin) check(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	dns["public_ip"] = myIP
-	match := false
+	// the record may point at this network's outgoing address (home router
+	// with a port forward) or straight at one of this machine's own
+	// addresses (a VPS, even when its outgoing traffic leaves elsewhere,
+	// e.g. through an exit node or VPN)
+	own := map[string]bool{}
+	if as, e := net.InterfaceAddrs(); e == nil {
+		for _, x := range as {
+			if n, ok := x.(*net.IPNet); ok {
+				own[n.IP.String()] = true
+			}
+		}
+	}
+	match, local := false, false
 	for _, x := range addrs {
 		match = match || x == myIP
+		local = local || own[x]
 	}
-	dns["ok"] = err == nil && (match || myIP == "")
+	dns["local"] = local
+	dns["ok"] = err == nil && (match || local || myIP == "")
 	out["dns"] = dns
 	// reachability + certificate
 	reach := map[string]any{}
@@ -585,6 +599,12 @@ func (a *Admin) check(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out["reach"] = reach
+	// a record that reaches this proxy with a valid certificate is right,
+	// whatever the outgoing address looks like
+	if dns["ok"] != true && err == nil && reach["ok"] == true {
+		dns["ok"] = true
+		dns["note"] = "points elsewhere than this server's outgoing address (" + myIP + "), but connections to it reach this proxy — fine"
+	}
 	writeJSON(w, 200, out)
 }
 

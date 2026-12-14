@@ -188,14 +188,17 @@ async function guide(m) {
       step(2, done2, "Check DNS, port forwarding and the certificate",
         h("p", { class: "sub" }, "Tests the name from the internet's point of view: does it point here, does a connection reach this proxy, and does it get a valid certificate (Let's Encrypt issues it on the first connection)."),
         h("button", { class: "btn", disabled: !done1, onclick: async (e) => {
+          const stepEl = e.target.closest(".step");
           e.target.disabled = true; chkOut.replaceChildren(h("p", { class: "sub" }, "Checking… (up to 20 s)"));
           try {
             const r = await api("check", {});
             const d = r.dns || {}, x = r.reach || {};
             chkOut.replaceChildren(
-              h("div", { class: "check" }, pill(d.ok ? "DNS ok" : "DNS", d.ok ? "ok" : "bad"), h("span", { class: "sub" }, d.error || ((d.addresses || []).join(", ") + (d.public_ip ? " — this network's public IP: " + d.public_ip : "")))),
+              h("div", { class: "check" }, pill(d.ok ? "DNS ok" : "DNS", d.ok ? "ok" : "bad"), h("span", { class: "sub" }, d.error || ((d.addresses || []).join(", ") +
+                (d.note ? " — " + d.note : d.local ? " — this server's own address" : d.public_ip ? " — this network's public IP: " + d.public_ip : "")))),
               h("div", { class: "check" }, pill(x.ok ? "reachable" : "not reachable", x.ok ? "ok" : "bad"), h("span", { class: "sub" }, x.ok ? "certificate valid until " + date(x.cert_until) + (x.issuer ? " (" + x.issuer.join(", ") + ")" : "") : (x.error || "") + " — check the port forward; some routers can't reach their own public IP from inside (then test from a phone on mobile data).")));
-            if (x.ok) setTimeout(route, 1500);
+            // tick the step off in place (re-rendering would wipe these results)
+            if (x.ok && stepEl) { stepEl.classList.add("done"); stepEl.querySelector(".num").textContent = "✓"; }
           } catch (er) { chkOut.replaceChildren(h("p", { class: "msg bad" }, er.message)); }
           e.target.disabled = false;
         } }, "Run the check"), chkOut),
