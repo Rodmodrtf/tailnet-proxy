@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // end to end: a TLS proxy, a login, a target on an allowed network and one
@@ -191,12 +192,15 @@ func TestViaTunnelAndNode(t *testing.T) {
 	if d := s.devices(context.Background()); len(d) != 1 || d[0].Name != "nas" || !d[0].Online {
 		t.Fatalf("devices %+v", d)
 	}
-	// out through an exit node: the node dials the looked-up address
-	s.SetConfig(Config{DataDir: t.TempDir(), Routes: []string{"localhost"}, Via: map[string]string{"localhost": "exit:x25"}})
-	node.got = nil
+	// a routed name that points at a private address is refused, whether it
+	// leaves through an exit node or this server's own internet
 	_, port, _ := net.SplitHostPort(addr)
-	if r := get("localhost:" + port); !strings.Contains(r, "via localhost") || len(node.got) != 1 || node.got[0] != "127.0.0.1:"+port {
-		t.Fatalf("exit node: %q %v", r, node.got)
+	for _, via := range []string{"exit:x25", ""} {
+		s.SetConfig(Config{DataDir: t.TempDir(), Routes: []string{"localhost"}, Via: map[string]string{"localhost": via}})
+		node.got = nil
+		if r := get("localhost:" + port); !strings.Contains(r, "private address") || len(node.got) != 0 {
+			t.Fatalf("private routed name via %q: %q %v", via, r, node.got)
+		}
 	}
 	// a tunnel that's down fails closed (no leak through this server)
 	s.SetConfig(Config{DataDir: t.TempDir(), Routes: []string{"itv.com"}, Via: map[string]string{"itv.com": "gone"}})
@@ -206,5 +210,82 @@ func TestViaTunnelAndNode(t *testing.T) {
 	// not routed, not on the tailnet -> refused
 	if r := get("example.com:80"); !strings.HasPrefix(r, "error:") {
 		t.Fatalf("internet: %q", r)
+	}
+}
+
+func TestPublicDest(t *testing.T) {
+	s := New(Config{DataDir: t.TempDir()})
+	for ip, want := range map[string]bool{
+		"127.0.0.1": false, "10.1.2.3": false, "192.168.0.1": false, "172.17.0.1": false,
+		"169.254.169.254": false, "100.100.100.100": false, "::1": false, "fd7a:115c:a1e0::1": false,
+		"fe80::1": false, "::ffff:127.0.0.1": false, "0.0.0.0": false,
+		"1.1.1.1": true, "2606:4700:4700::1111": true,
+	} {
+		_, err := s.publicDest(context.Background(), "x", []net.IP{net.ParseIP(ip)})
+		if (err == nil) != want {
+			t.Errorf("%s: public=%v, want %v", ip, err == nil, want)
+		}
+	}
+	// the first safe address wins
+	ip, err := s.publicDest(context.Background(), "x", []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("1.1.1.1")})
+	if err != nil || ip.String() != "1.1.1.1" {
+		t.Fatalf("mixed: %v %v", ip, err)
+	}
+}
+
+func TestSignOut(t *testing.T) {
+	s := New(Config{DataDir: t.TempDir()})
+	s.signIn("203.0.113.4", "a")
+	s.signOut("203.0.113.4", "b") // someone else's token can't end it
+	s.mu.Lock()
+	ss, ok := s.sessions["203.0.113.4"]
+	s.mu.Unlock()
+	if !ok {
+		t.Fatal("signed out by another login")
+	}
+	if d := time.Until(ss.until); d > signInTTL || d < signInTTL-time.Minute {
+		t.Fatalf("ttl %v", d)
+	}
+	s.signOut("203.0.113.4", "a")
+	s.mu.Lock()
+	_, ok = s.sessions["203.0.113.4"]
+	s.mu.Unlock()
+	if ok {
+		t.Fatal("still signed in")
+	}
+}
+
+func TestSessionEndpoint(t *testing.T) {
+	s := New(Config{DataDir: t.TempDir()})
+	tok, err := s.AddUser("a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method string) int {
+		r := httptest.NewRequest(method, "/.superui/session", nil)
+		r.RemoteAddr = "203.0.113.4:5555"
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	if c := do(http.MethodGet); c != 200 {
+		t.Fatalf("sign in: %d", c)
+	}
+	if _, ok := s.sessionUser("203.0.113.4"); !ok {
+		t.Fatal("not signed in")
+	}
+	if c := do(http.MethodDelete); c != 200 {
+		t.Fatalf("sign out: %d", c)
+	}
+	if _, ok := s.sessionUser("203.0.113.4"); ok {
+		t.Fatal("still signed in")
+	}
+	// preflight allows DELETE
+	r := httptest.NewRequest(http.MethodOptions, "/.superui/session", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if !strings.Contains(w.Header().Get("Access-Control-Allow-Methods"), "DELETE") {
+		t.Fatal("preflight")
 	}
 }

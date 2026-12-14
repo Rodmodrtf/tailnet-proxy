@@ -8,7 +8,8 @@ stays direct.
 This repo is the **server**: a single Docker container that joins your
 tailnet with its own built-in Tailscale node, can run WireGuard tunnels, and
 acts as the proxy. Browsers use it
-through the **Tailnet Proxy** Chrome extension (distributed privately), which
+through the **Tailnet Proxy** Chrome extension
+([Chrome Web Store](https://chromewebstore.google.com/detail/tailnet-proxy/gphomjcnhgpdohodmebeghaofaanefan)), which
 sends only tailnet addresses (`100.x`, `*.ts.net`, short names like
 `homeserver`) and your routed websites through the proxy, logs in for you and
 shows per tab how a site is reached. superui (a router UI) has the same proxy
@@ -114,6 +115,18 @@ Shared by the server and superui:
   `this server`)
 - `GET /.superui/devices` (Bearer) → `{devices: [{name, dns, ip, os, online}]}`
 - `GET /.superui/ping` → `204`
+- `GET /.superui/session` (Bearer) → signs the caller's address in for
+  30 min (the extension renews it every minute);
+  `DELETE /.superui/session` ends it (extension 2.3+, when turned off or
+  the login is forgotten)
+
+Things to know:
+
+- A signed-in address is trusted without a per-request login, so anyone
+  sharing that public IP (same NAT, other apps on the PC) can use the proxy
+  for your tailnet and routed websites while you're signed in.
+- Routed websites must resolve to public addresses: a routed name pointing
+  at a private, loopback, link-local or this server's own address is refused.
 
 ## Privacy
 
